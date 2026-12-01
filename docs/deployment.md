@@ -45,9 +45,11 @@ cron job. Source ids are listed by `GET /health/sources` (`musicbrainz`,
 
 ## Container
 
-The image is built from `deploy/Dockerfile` (multi-stage, `debian:trixie-slim`
-runtime) and published to `ghcr.io/dorskfr/shirabe:<version>` by the
-tag-driven `release` workflow, or by `make image/release`. Images are tagged
+The image is built from `deploy/Dockerfile`: a static musl binary on the
+distroless `ghcr.io/dorskfr/base-static` runtime (no shell, runs as uid 65532,
+coverart cache at `/var/cache/shirabe/coverart`). It is published to
+`ghcr.io/dorskfr/shirabe:<version>` by the tag-driven `release` workflow, or by
+`make image/release`. Images are tagged
 with the `Cargo.toml` version only; there is no `latest`.
 
 The container exposes and listens on port 8800 (override with `SHIRABE_BIND`).
