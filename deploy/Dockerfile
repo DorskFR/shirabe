@@ -14,4 +14,4 @@ COPY --from=builder /app/target/x86_64-unknown-linux-musl/release/shirabe /usr/l
 COPY --from=builder --chown=65532:65532 /out/var/cache/shirabe /var/cache/shirabe
 USER 65532:65532
 EXPOSE 8800
-ENTRYPOINT ["/usr/local/bin/shirabe"]
+CMD ["shirabe"]
