@@ -32,9 +32,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{OriginalUri, Path, State};
+use axum::extract::{OriginalUri, Path, Request, State};
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -42,6 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::config::Config;
+use crate::rate_limit::{self, RateLimiter};
 use crate::telemetry::client::TracedSend;
 
 /// Header advertising cache disposition (`HIT` served from disk, `MISS` fetched).
@@ -65,6 +67,7 @@ pub struct CoverArtState {
     upstream_base: String,
     insecure_ia: bool,
     locks: KeyedLocks,
+    ia_limiter: RateLimiter,
 }
 
 struct KeyedLocks {
@@ -134,6 +137,11 @@ impl CoverArtState {
             upstream_base: config.coverart_upstream_base.trim_end_matches('/').to_string(),
             insecure_ia: config.coverart_insecure_ia,
             locks: KeyedLocks::new(),
+            ia_limiter: RateLimiter::new(
+                config.ia_rate_limit_per_sec,
+                config.ia_rate_limit_burst,
+                config.trust_x_forwarded_for,
+            ),
         }
     }
 
@@ -164,11 +172,18 @@ struct Meta {
 
 /// Build the Cover Art route group, merged in `build_router` alongside the other
 /// facades.
-pub fn router() -> Router<Arc<AppState>> {
+pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/_ia/{host}/{*path}",
+            get(ia_passthrough).route_layer(from_fn_with_state(state.clone(), ia_rate_limit)),
+        )
         .route("/release/{*rest}", get(release))
         .route("/release-group/{*rest}", get(release_group))
-        .route("/_ia/{host}/{*path}", get(ia_passthrough))
+}
+
+async fn ia_rate_limit(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    rate_limit::enforce(&state.coverart.ia_limiter, req, next).await
 }
 
 #[tracing::instrument(skip_all)]
@@ -894,6 +909,7 @@ mod tests {
             upstream_base: "https://example.invalid".to_string(),
             insecure_ia: false,
             locks: KeyedLocks::new(),
+            ia_limiter: RateLimiter::new(0, 1, false),
         };
         cache_put(&ca, "/_ia/h/x", 200, Some("image/png"), b"new-body").await;
         assert!(cache_get(&ca, "/_ia/h/x", 60, 60).await.is_some());
@@ -995,6 +1011,7 @@ mod tests {
             upstream_base: "https://example.invalid".to_string(),
             insecure_ia: false,
             locks: KeyedLocks::new(),
+            ia_limiter: RateLimiter::new(0, 1, false),
         };
         let key = strip_mount_prefix("/coverart/release/mbid-1");
         cache_put(&ca, key, 200, Some("application/json"), b"{\"images\":[]}").await;

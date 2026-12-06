@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod models;
 pub mod queries;
 pub mod query;
+pub mod rate_limit;
 pub mod repo;
 pub mod search;
 pub mod search_cache;
@@ -22,7 +23,10 @@ pub mod telemetry;
 
 use std::sync::Arc;
 
+use std::net::SocketAddr;
+
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::get;
 use sqlx::PgPool;
 
@@ -111,7 +115,7 @@ pub async fn serve(
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(addr = %bind, "listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -145,10 +149,14 @@ fn music_alias_router() -> Router<Arc<AppState>> {
         .merge(ws2_router())
 }
 
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+
 /// Build the full application router over the shared state.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let app = Router::new()
         .route("/health", get(handlers::health))
+        .route("/healthz", get(handlers::health))
+        .route("/version", get(handlers::version))
         .route("/health/sources", get(handlers::health_sources))
         .merge(ws2_router())
         .nest("/musicbrainz", ws2_router())
@@ -159,8 +167,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/tmdb", facades::tmdb::router())
         .merge(facades::fanart::router())
         .nest("/fanart", facades::fanart::router())
-        .merge(facades::coverart::router())
-        .nest("/coverart", facades::coverart::router());
+        .merge(facades::coverart::router(&state))
+        .nest("/coverart", facades::coverart::router(&state));
 
     // Opt-in query explorer: needs SHIRABE_DEBUG_UI=1 and a non-empty
     // SHIRABE_DEBUG_UI_TOKEN; every `/debug/*` request must present that bearer.
@@ -177,6 +185,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     app.fallback(error::no_such_route)
         .method_not_allowed_fallback(error::method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(telemetry::server::trace_layer())
         .with_state(state)
 }
@@ -190,17 +199,29 @@ mod tests {
 
     use super::{AppState, build_router};
     use crate::config::Cli;
-    use crate::db::{Pools, connect_lazy};
+    use crate::db::Pools;
     use crate::facades::coverart::CoverArtState;
     use crate::sources::Registry;
     use crate::sources::tvdb::TokenStore;
 
+    const NO_DB: &str = "postgres://x@127.0.0.1:1/x";
+
     fn test_state() -> std::sync::Arc<AppState> {
-        // Lazy pool: never connects, so the router builds without a live DB.
-        let cli = Cli::try_parse_from(["shirabe", "--database-url", "postgres://x/x"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "shirabe",
+            "--database-url",
+            NO_DB,
+            "--coverart-upstream-base",
+            "http://127.0.0.1:1",
+        ])
+        .unwrap();
         let config = cli.config;
         let pools = Pools {
-            musicbrainz: connect_lazy("postgres://x/x", 1).unwrap(),
+            musicbrainz: sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_millis(50))
+                .connect_lazy(NO_DB)
+                .unwrap(),
             shirabe: None,
             imdb: None,
             tmdb: None,

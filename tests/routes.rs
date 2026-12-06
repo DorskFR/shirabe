@@ -17,7 +17,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn health_reports_db_failure_as_500_error_shape() {
     let st = state(&[]);
-    for path in ["/health", "/ws/2", "/musicbrainz/ws/2", "/music/ws/2"] {
+    for path in ["/health", "/healthz", "/ws/2", "/musicbrainz/ws/2", "/music/ws/2"] {
         let (status, body) = get(&st, path).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
         assert_eq!(body["error"], "internal database error", "{path}");
@@ -277,6 +277,67 @@ async fn coverart_ia_guard_rejects_private_hosts_on_both_mounts() {
         let resp = send(&st, "GET", path).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
     }
+}
+
+#[tokio::test]
+async fn version_reports_the_crate_version() {
+    let (status, body) = get(&state(&[]), "/version").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }));
+}
+
+async fn ia_from(st: &Arc<AppState>, path: &str, client: &str) -> Response {
+    let req = Request::builder().uri(path).header("x-forwarded-for", format!("10.9.9.9, {client}"));
+    build_router(st.clone()).oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn ia_is_rate_limited_per_forwarded_client_on_both_mounts() {
+    let st = state(&[
+        "--ia-rate-limit-per-sec",
+        "1",
+        "--ia-rate-limit-burst",
+        "2",
+        "--trust-x-forwarded-for",
+    ]);
+    let ia = "/_ia/127.0.0.1/x.jpg";
+    assert_eq!(ia_from(&st, ia, "198.51.100.1").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        ia_from(&st, "/coverart/_ia/127.0.0.1/x.jpg", "198.51.100.1").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let limited = ia_from(&st, ia, "198.51.100.1").await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["retry-after"], "1");
+    assert_eq!(body_json(limited).await["error"], "shirabe: rate limited");
+
+    assert_eq!(ia_from(&st, ia, "198.51.100.2").await.status(), StatusCode::FORBIDDEN);
+    for path in ["/health/sources", "/version", "/3/configuration"] {
+        assert_eq!(ia_from(&st, path, "198.51.100.1").await.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn ia_rate_limit_zero_disables_it() {
+    let st = state(&["--ia-rate-limit-per-sec", "0", "--ia-rate-limit-burst", "1"]);
+    for _ in 0..5 {
+        assert_eq!(send(&st, "GET", "/_ia/127.0.0.1/x.jpg").await.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn oversized_request_body_is_rejected() {
+    let st = state(&["--debug-ui", "--debug-ui-token", "s3cret"]);
+    let body = format!(r#"{{"name":"{}"}}"#, "x".repeat(shirabe::MAX_REQUEST_BODY_BYTES));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/debug/run")
+        .header("authorization", "Bearer s3cret")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = build_router(st).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 async fn debug_get(st: &Arc<AppState>, bearer: Option<&str>) -> Response {

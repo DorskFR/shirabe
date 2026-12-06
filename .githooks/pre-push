@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+cargo check --all-targets --quiet
+cargo test --quiet

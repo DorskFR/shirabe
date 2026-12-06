@@ -6,7 +6,7 @@ MusicBrainz, TMDB, TheTVDB, fanart.tv and Cover Art Archive APIs served from loc
 
 [![CI](https://github.com/DorskFR/shirabe/actions/workflows/ci.yml/badge.svg)](https://github.com/DorskFR/shirabe/actions/workflows/ci.yml)
 [![image](https://img.shields.io/github/v/tag/DorskFR/shirabe?label=ghcr.io)](https://github.com/DorskFR/shirabe/pkgs/container/shirabe)
-[![license](https://img.shields.io/badge/license-WTFPL-blue)](Cargo.toml)
+[![license](https://img.shields.io/github/license/DorskFR/shirabe)](LICENSE)
 
 ```mermaid
 flowchart LR
@@ -23,32 +23,20 @@ flowchart LR
 ```
 
 ```console
-$ curl -s 'localhost:8800/ws/2/artist?query=seaside%20radoi' | jq .
+$ curl -s 'localhost:8800/ws/2/artist?query=seaside%20radoi' | jq '.artists[0] | {id, name, score, type, country, aliases: [.aliases[].name]}'
 {
-  "count": 1,
-  "offset": 0,
-  "artists": [
-    {
-      "id": "11111111-1111-4111-8111-111111111111",
-      "name": "Seaside Radio",
-      "score": 65,
-      "aliases": [
-        {
-          "name": "Régio Costera",
-          "sort-name": "Costera, Régio"
-        }
-      ],
-      "disambiguation": "test band",
-      "type": "Group",
-      "country": "GB"
-    }
+  "id": "11111111-1111-4111-8111-111111111111",
+  "name": "Seaside Radio",
+  "score": 65,
+  "type": "Group",
+  "country": "GB",
+  "aliases": [
+    "Régio Costera"
   ]
 }
 ```
 
-`score` is trigram similarity scaled to 0-100.
-
-Each API keeps its native paths and JSON shapes, so existing clients only change their base URL; ws/2 search runs on `pg_trgm` instead of SOLR. TMDB and TheTVDB searches also consult a local IMDb title index, and cross-provider ids from their payloads go into an `xref` table.
+`score` is trigram similarity scaled to 0-100. Each API keeps its native paths and JSON shapes, so existing clients only change their base URL; ws/2 search runs on `pg_trgm` instead of SOLR. TMDB and TheTVDB searches also consult a local IMDb title index, and cross-provider ids from their payloads go into an `xref` table.
 
 ## Quick start
 
@@ -61,12 +49,14 @@ docker run -d --name mb-fixture --network shirabe -e POSTGRES_PASSWORD=mb postgr
 until docker exec mb-fixture pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
 cat tests/fixtures/musicbrainz.sql migrations/000*.sql | docker exec -i mb-fixture psql -q -U postgres
 docker run --rm -d --name shirabe --network shirabe -p 8800:8800 \
-  -e DATABASE_URL=postgres://postgres:mb@mb-fixture/postgres ghcr.io/dorskfr/shirabe:0.8.4
+  -e DATABASE_URL=postgres://postgres:mb@mb-fixture/postgres ghcr.io/dorskfr/shirabe:0.9.0
 ```
 
 ```console
-$ curl -s localhost:8800/health
+$ curl -s localhost:8800/healthz
 {"status":"ok"}
+$ curl -s localhost:8800/version
+{"version":"0.9.0"}
 ```
 
 ```sh
@@ -82,34 +72,8 @@ For a real mirror, apply `migrations/000*.sql` once and set `DATABASE_URL`: [doc
 `query=` fields: `release:`, `artist:`, `recording:`, `date:(YYYY*)`, `arid:`, `primarytype:`, `status:`.
 
 ```console
-$ curl -sG localhost:8800/ws/2/release --data-urlencode 'query=release:(harbor lights) AND artist:(seaside radio)' -d limit=1 | jq .
-{
-  "count": 2,
-  "offset": 0,
-  "releases": [
-    {
-      "id": "33333333-3333-4333-8333-333333333333",
-      "title": "Harbour Lights",
-      "date": "1997-05-21",
-      "score": 71,
-      "status": "Official",
-      "disambiguation": "deluxe edition",
-      "artist-credit": [
-        {
-          "artist": {
-            "id": "11111111-1111-4111-8111-111111111111",
-            "name": "Seaside Radio"
-          }
-        }
-      ],
-      "track-count": 2,
-      "release-group": {
-        "id": "22222222-2222-4222-8222-222222222222",
-        "primary-type": "Album"
-      }
-    }
-  ]
-}
+$ curl -sG localhost:8800/ws/2/release --data-urlencode 'query=release:(harbor lights) AND artist:(seaside radio)' -d limit=1 | jq -c '.releases[0] | {id, title, date, score, status}'
+{"id":"33333333-3333-4333-8333-333333333333","title":"Harbour Lights","date":"1997-05-21","score":71,"status":"Official"}
 ```
 
 ### Browse an artist's release groups
@@ -139,8 +103,9 @@ Client API keys are ignored; shirabe uses its own server-side keys. Details: [do
 | `GET` | `/ws/2/{artist,release,recording,release-group}/{mbid}` | Lookup, with the `inc=` tokens listed in the API doc |
 | `GET` | `/ws/2/release-group?artist=<mbid>` | Release groups of an artist |
 | `GET` | `/3/*`, `/v4/*`, `/v3/*` | TMDB, TheTVDB and fanart.tv in their native shapes, cache-first |
-| `GET` | `/release/*`, `/release-group/*`, `/_ia/*` | Cover Art Archive redirects and an on-disk image byte cache |
-| `GET` | `/health` | `{"status":"ok"}` when the mirror is reachable |
+| `GET` | `/release/*`, `/release-group/*`, `/_ia/*` | Cover Art Archive redirects and an on-disk image byte cache; `/_ia` is rate-limited per client |
+| `GET` | `/healthz`, `/health` | `{"status":"ok"}` when the mirror is reachable |
+| `GET` | `/version` | `{"version":"x.y.z"}` |
 | `GET` | `/health/sources` | Per-source health and staleness (diagnostic, not a probe) |
 
 Unknown paths: `404 {"error":"shirabe: no such route: GET /ws/2/label"}`. Aliases, `inc=` tokens, error shapes and storage model: [docs/shirabe-api-contract.md](docs/shirabe-api-contract.md).
@@ -182,4 +147,4 @@ Rust 1.94+, nightly for `rustfmt`.
 
 ## License
 
-WTFPL, declared in [`Cargo.toml`](Cargo.toml). No `LICENSE` file.
+MIT, see [`LICENSE`](LICENSE).

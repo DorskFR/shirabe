@@ -59,7 +59,7 @@ same handlers back both forms. Embedded URLs inside payloads stay canonical
   ws/2 client can use `/music` or `/music/ws/2` as its base URL.
 - The former `/tv`, `/movie`, `/movies` category roots and the `/cover`
   namespace are **retired** and 404.
-- `/health` and `/health/sources` exist at the root only.
+- `/health`, `/healthz`, `/version` and `/health/sources` exist at the root only.
 - `/debug/queries` (+ `/debug/run`) exists only when `SHIRABE_DEBUG_UI` is set.
 
 ### 1.2 Error shapes
@@ -138,7 +138,8 @@ by `primarytype:` and `status:`.
 | `GET /ws/2/recording/{mbid}?inc=releases+artist-credits+aliases` | | recording + releases |
 | `GET /ws/2/release-group?artist=<mbid>&limit=&offset=` | browse by artist MBID | `{"release-group-count", "release-group-offset", "release-groups": [...]}` |
 | `GET /ws/2/release-group/{mbid}` | | release-group lookup |
-| `GET /health`, `GET /ws/2` | | DB ping, `{"status":"ok"}` |
+| `GET /health`, `GET /healthz`, `GET /ws/2` | | DB ping, `{"status":"ok"}` |
+| `GET /version` | | `{"version":"x.y.z"}` |
 | `GET /health/sources` | | per-source health/staleness report |
 
 ### 2.2 Scoring
@@ -252,7 +253,9 @@ Two layers:
   unique-local, multicast, reserved, benchmarking, documentation, or an IPv6
   mapped/compatible/NAT64/6to4 form embedding one) is rejected with 403. The
   vetted addresses are the ones the proxy connects to, so a DNS answer cannot
-  change between the check and the connection.
+  change between the check and the connection. Requests are rate-limited per
+  client (token bucket, default 50/s, burst 500); over the limit answers `429`
+  `{"error":"shirabe: rate limited"}` with `Retry-After`.
 
 Both layers cap upstream bodies at **20 MiB**: a larger `Content-Length` is
 refused before the body is read, and a chunked body is aborted the moment it

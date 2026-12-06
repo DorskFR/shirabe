@@ -436,7 +436,7 @@ pub async fn lookup_release_group(
     )
 }
 
-/// `GET /health` and `GET /ws/2` ping.
+/// `GET /health`, `GET /healthz` and `GET /ws/2` ping.
 #[tracing::instrument(
     skip_all,
     fields(otel.status_code = Empty, otel.status_description = Empty)
@@ -444,6 +444,11 @@ pub async fn lookup_release_group(
 pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     traced(repo::ping(state.pool()).await.map_err(ApiError::from))?;
     Ok(Json(json!({ "status": "ok" })))
+}
+
+/// `GET /version`.
+pub async fn version() -> Json<Value> {
+    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
 /// `GET /health/sources` — per-source observability.
