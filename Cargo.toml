@@ -1,9 +1,9 @@
 [package]
 name = "shirabe"
-version = "0.8.6"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.94"
-license = "WTFPL"
+license = "MIT"
 authors = ["DorskFR"]
 description = "MusicBrainz, TMDB, TheTVDB, fanart.tv and Cover Art Archive APIs served from local Postgres mirrors and caches."
 
@@ -51,6 +51,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 tracing-opentelemetry = { version = "0.34", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 tempfile = "3"

@@ -58,7 +58,7 @@ pub fn state_with_db(musicbrainz_url: &str, extra_args: &[&str]) -> Arc<AppState
 /// connect to a freshly created database on a busy postgres can exceed 500 ms.
 fn lazy_pool(url: &str) -> PgPool {
     let acquire_timeout =
-        if url == NO_DB { Duration::from_millis(500) } else { Duration::from_secs(10) };
+        if url == NO_DB { Duration::from_millis(50) } else { Duration::from_secs(10) };
     PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(acquire_timeout)

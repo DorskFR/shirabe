@@ -55,6 +55,9 @@ if it is unset.
 | `SHIRABE_COVERART_POSITIVE_TTL_SECS` | `2592000` | Byte-cache TTL for 200 responses (30 days) |
 | `SHIRABE_COVERART_NEGATIVE_TTL_SECS` | `21600` | Byte-cache TTL for 404 responses (6 hours) |
 | `SHIRABE_COVERART_UPSTREAM_BASE` | `https://coverartarchive.org` | Upstream for the `/release`, `/release-group` redirect layer |
+| `SHIRABE_IA_RATE_LIMIT_PER_SEC` | `50` | Sustained `/_ia` requests per second per client; `0` disables |
+| `SHIRABE_IA_RATE_LIMIT_BURST` | `500` | `/_ia` burst capacity per client |
+| `SHIRABE_TRUST_X_FORWARDED_FOR` | `false` | Key the rate limit on the last `X-Forwarded-For` hop; enable only behind a proxy that appends it |
 
 ## Debug UI
 

@@ -223,6 +223,20 @@ pub struct Config {
     #[arg(long, env = "SHIRABE_COVERART_NEGATIVE_TTL_SECS", default_value_t = 21_600)]
     pub coverart_negative_ttl_secs: u64,
 
+    /// Sustained requests per second per client on the public `/_ia/` route;
+    /// `0` disables the limit.
+    #[arg(long, env = "SHIRABE_IA_RATE_LIMIT_PER_SEC", default_value_t = 50)]
+    pub ia_rate_limit_per_sec: u32,
+
+    /// Burst capacity per client on the public `/_ia/` route.
+    #[arg(long, env = "SHIRABE_IA_RATE_LIMIT_BURST", default_value_t = 500)]
+    pub ia_rate_limit_burst: u32,
+
+    /// Key rate limits on the last `X-Forwarded-For` hop instead of the socket
+    /// peer. Enable only behind a proxy that appends the client address.
+    #[arg(long, env = "SHIRABE_TRUST_X_FORWARDED_FOR", default_value_t = false)]
+    pub trust_x_forwarded_for: bool,
+
     /// Upstream Cover Art Archive base for the `/release` and `/release-group`
     /// redirect layer.
     #[arg(

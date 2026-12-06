@@ -62,11 +62,17 @@ inject `DATABASE_URL` and the API keys from your secret store.
 
 ## Probes
 
-- `GET /health` (also `GET /ws/2`) pings the mirror and returns
-  `{"status":"ok"}`. Use it for readiness and liveness.
+- `GET /healthz` (also `GET /health`, `GET /ws/2`) pings the mirror and
+  returns `{"status":"ok"}`. Use it for readiness and liveness.
+- `GET /version` returns `{"version":"x.y.z"}`.
 - `GET /health/sources` probes every backing store (each capped at 2 s, run
   concurrently) and reports per-source health and staleness. It is diagnostic
   only; do not wire it as a probe.
 
 If the `/_ia` image proxy is used, mount persistent storage at
 `SHIRABE_COVERART_CACHE_DIR` and size it to `SHIRABE_COVERART_CACHE_MAX_BYTES`.
+
+`/_ia` is rate-limited per client address (`SHIRABE_IA_RATE_LIMIT_*`). Behind a
+reverse proxy that appends the client to `X-Forwarded-For`, set
+`SHIRABE_TRUST_X_FORWARDED_FOR=true`; otherwise every client shares the proxy's
+bucket.

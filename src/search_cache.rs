@@ -206,12 +206,13 @@ mod tests {
         assert_ne!(a, SearchKey::new("release", "harbour lights", 25, 0, Some("xml")));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn entries_expire_after_ttl() {
-        let cache = SearchCache::new(Duration::from_millis(40), 10);
+        let cache = SearchCache::new(Duration::from_secs(40), 10);
         cache.insert(key("a"), Bytes::from_static(b"1"));
+        tokio::time::advance(Duration::from_secs(39)).await;
         assert_eq!(cache.get(&key("a")).as_deref(), Some(&b"1"[..]));
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(cache.get(&key("a")).is_none());
         assert!(cache.is_empty());
     }
@@ -239,7 +240,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_identical_searches_compute_once() {
         let cache = SearchCache::new(Duration::from_secs(60), 10);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -319,7 +320,7 @@ mod tests {
         assert_eq!(spawned.span_context.trace_id(), caller.span_context.trace_id());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn disabled_cache_still_single_flights() {
         let cache = SearchCache::new(Duration::ZERO, 0);
         let calls = Arc::new(AtomicUsize::new(0));

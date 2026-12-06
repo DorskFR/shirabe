@@ -533,7 +533,7 @@ mod tests {
 
     /// A probe that overruns the timeout is cut off and reported unhealthy; the
     /// other sources' probes still land, and the report returns promptly.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn health_report_times_out_slow_probe() {
         let pools = Pools {
             musicbrainz: sqlx::postgres::PgPoolOptions::new()
@@ -549,7 +549,7 @@ mod tests {
         registry.register(Arc::new(FakeSource));
         registry.register(Arc::new(SlowSource));
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let report = registry.health_report().await;
         let elapsed = started.elapsed();
         assert!(
