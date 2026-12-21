@@ -190,6 +190,22 @@ async fn ia_guard_blocks_reserved_literals_and_names_resolving_to_loopback() {
 }
 
 #[tokio::test]
+async fn ia_guard_blocks_userinfo_and_non_canonical_ipv4_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = coverart_state("http://unused.invalid", &dir, false);
+    let mut leaked = Vec::new();
+    for host in ["x@127.0.0.1", "2130706433", "127.1", "0x7f.0.0.1", "x@169.254.169.254"] {
+        let resp = send(&st, "GET", &format!("/_ia/{host}/x.jpg")).await;
+        let status = resp.status();
+        let body = body_bytes(resp).await;
+        if status != StatusCode::FORBIDDEN || body != b"forbidden host".as_slice() {
+            leaked.push((host, status));
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[tokio::test]
 async fn concurrent_manifest_misses_are_single_flight() {
     let server = MockServer::start().await;
     let manifest = json!({ "images": [{ "front": true, "id": 1 }] });

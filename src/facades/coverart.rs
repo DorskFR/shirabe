@@ -256,12 +256,17 @@ async fn ia_passthrough(
 ) -> Response {
     let ca = &state.coverart;
 
-    if !ca.insecure_ia
-        && let Err(reason) = guard_host(&host)
-    {
-        tracing::warn!(host, reason, "coverart /_ia host rejected");
-        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
-    }
+    let scheme = if ca.insecure_ia { "http" } else { "https" };
+    let guarded = ia_upstream_url(scheme, uri.path(), uri.query()).and_then(|url| {
+        if ca.insecure_ia { Ok(url) } else { guard_ia_url(&url, &host).map(|()| url) }
+    });
+    let url = match guarded {
+        Ok(url) => url,
+        Err(reason) => {
+            tracing::warn!(host, reason, "coverart /_ia host rejected");
+            return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        }
+    };
 
     let key = ia_cache_key(uri.path(), uri.query());
     let pos = ca.positive_ttl.as_secs();
@@ -279,21 +284,14 @@ async fn ia_passthrough(
     }
     span.record("cache.hit", false);
 
-    let scheme = if ca.insecure_ia { "http" } else { "https" };
-    let mut url = format!("{scheme}://{}", ia_rest(uri.path()));
-    if let Some(q) = uri.query() {
-        url.push('?');
-        url.push_str(q);
-    }
-
-    let resp = match ca.ia_client.get(&url).send_traced().await {
+    let resp = match ca.ia_client.get(url.clone()).send_traced().await {
         Ok(resp) => resp,
         Err(e) => {
             if let Some(reason) = blocked_host_reason(&e) {
                 tracing::warn!(host, reason, "coverart /_ia host rejected");
                 return (StatusCode::FORBIDDEN, "forbidden host").into_response();
             }
-            tracing::warn!(error = %e, url, "coverart /_ia upstream request failed");
+            tracing::warn!(error = %e, url = %url, "coverart /_ia upstream request failed");
             return (StatusCode::BAD_GATEWAY, "upstream error").into_response();
         }
     };
@@ -585,20 +583,46 @@ fn blocked_host_reason(e: &reqwest::Error) -> Option<&'static str> {
     None
 }
 
-/// Up-front SSRF guard for what the client resolver never sees: an explicit port
-/// (HTTPS :443 is enforced by construction) and IP literals, which hyper connects
-/// to without resolving. Names are vetted by [`PublicOnlyResolver`] at connect.
-fn guard_host(host: &str) -> Result<(), &'static str> {
-    if host.is_empty() {
-        return Err("empty host");
+fn ia_upstream_url(
+    scheme: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Result<reqwest::Url, &'static str> {
+    let mut url = format!("{scheme}://{}", ia_rest(path));
+    if let Some(q) = query {
+        url.push('?');
+        url.push_str(q);
     }
-    if host.contains(':') {
+    reqwest::Url::parse(&url).map_err(|_| "unparseable upstream url")
+}
+
+/// Up-front SSRF guard on the parsed URL, i.e. the host hyper actually dials,
+/// for what the client resolver never sees: userinfo, an explicit port (HTTPS
+/// :443 is enforced by construction) and IP hosts, which hyper connects to
+/// without resolving. The WHATWG parser turns `2130706433`, `127.1` or
+/// `0x7f.0.0.1` into an IPv4 host, so those are vetted here, not left to the
+/// resolver as names. Names are vetted by [`PublicOnlyResolver`] at connect.
+fn guard_ia_url(url: &reqwest::Url, segment: &str) -> Result<(), &'static str> {
+    if url.scheme() != "https" {
+        return Err("non-https scheme");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("userinfo not allowed");
+    }
+    if url.port().is_some() {
         return Err("explicit port not allowed");
     }
-    if let Ok(ip) = host.parse::<IpAddr>()
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return Err("empty host");
+    };
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>()
         && ip_is_blocked(ip)
     {
         return Err("non-public address");
+    }
+    if !host.eq_ignore_ascii_case(segment) {
+        return Err("host differs from the requested segment");
     }
     Ok(())
 }
@@ -843,15 +867,49 @@ mod tests {
 
     #[test]
     fn guard_rejects_ports_and_private_literals_but_defers_names() {
-        assert!(guard_host("").is_err());
-        assert!(guard_host("archive.org:443").is_err());
-        assert!(guard_host("[::1]").is_err());
-        assert!(guard_host("127.0.0.1").is_err());
-        assert!(guard_host("10.1.2.3").is_err());
-        assert!(guard_host("100.64.0.1").is_err());
-        assert!(guard_host("1.1.1.1").is_ok());
-        assert!(guard_host("archive.org").is_ok());
-        assert!(guard_host("localhost").is_ok());
+        let guard = |host: &str| {
+            ia_upstream_url("https", &format!("/_ia/{host}/x.jpg"), None)
+                .and_then(|url| guard_ia_url(&url, host))
+        };
+        assert!(guard("").is_err());
+        assert_eq!(guard("archive.org:443"), Err("host differs from the requested segment"));
+        assert_eq!(guard("archive.org:8443"), Err("explicit port not allowed"));
+        assert_eq!(guard("[::1]"), Err("non-public address"));
+        assert_eq!(guard("127.0.0.1"), Err("non-public address"));
+        assert_eq!(guard("10.1.2.3"), Err("non-public address"));
+        assert_eq!(guard("100.64.0.1"), Err("non-public address"));
+        assert_eq!(guard("1.1.1.1"), Ok(()));
+        assert_eq!(guard("archive.org"), Ok(()));
+        assert_eq!(guard("Archive.org"), Ok(()));
+        assert_eq!(guard("localhost"), Ok(()));
+    }
+
+    #[test]
+    fn guard_vets_the_host_the_parsed_url_dials() {
+        let guard = |host: &str| {
+            ia_upstream_url("https", &format!("/_ia/{host}/x.jpg"), None)
+                .and_then(|url| guard_ia_url(&url, host))
+        };
+        let verdicts: Vec<_> = [
+            "x@127.0.0.1",
+            "x@10.96.0.1",
+            "x@archive.org",
+            "2130706433",
+            "127.1",
+            "0x7f.0.0.1",
+            "0x7f.1",
+            "10.1",
+            "169.254.169.254",
+        ]
+        .into_iter()
+        .map(|host| (host, guard(host)))
+        .collect();
+        let expected = |host: &str| {
+            if host.contains('@') { Err("userinfo not allowed") } else { Err("non-public address") }
+        };
+        let wrong: Vec<_> = verdicts.iter().filter(|(host, got)| *got != expected(host)).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(guard("16843009"), Err("host differs from the requested segment"));
     }
 
     #[tokio::test]
