@@ -54,11 +54,27 @@ struct Entry {
     expires_at: Instant,
 }
 
+/// `order` holds exactly the keys of `entries`, oldest insert first. Every
+/// entry gets the same TTL, so insert order is also expiry order and the
+/// expired entries are always a prefix of `order`.
 #[derive(Default)]
 struct Inner {
     entries: HashMap<SearchKey, Entry>,
     order: VecDeque<SearchKey>,
     inflight: HashMap<SearchKey, Arc<Slot>>,
+}
+
+impl Inner {
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some(front) = self.order.front() {
+            if self.entries.get(front).is_some_and(|e| e.expires_at > now) {
+                break;
+            }
+            if let Some(front) = self.order.pop_front() {
+                self.entries.remove(&front);
+            }
+        }
+    }
 }
 
 /// Bounded TTL cache of serialised search responses. Cloning shares the store.
@@ -97,11 +113,12 @@ impl SearchCache {
         if !self.enabled() {
             return None;
         }
+        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         match inner.entries.get(key) {
-            Some(e) if e.expires_at > Instant::now() => Some(e.body.clone()),
+            Some(e) if e.expires_at > now => Some(e.body.clone()),
             Some(_) => {
-                inner.entries.remove(key);
+                inner.evict_expired(now);
                 None
             }
             None => None,
@@ -114,18 +131,14 @@ impl SearchCache {
         }
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        if inner.entries.len() >= self.max_entries {
-            inner.entries.retain(|_, e| e.expires_at > now);
+        inner.evict_expired(now);
+        if inner.entries.remove(&key).is_some() {
+            inner.order.retain(|k| k != &key);
         }
         while inner.entries.len() >= self.max_entries {
-            match inner.order.pop_front() {
-                Some(oldest) => {
-                    inner.entries.remove(&oldest);
-                }
-                None => break,
-            }
+            let Some(oldest) = inner.order.pop_front() else { break };
+            inner.entries.remove(&oldest);
         }
-        inner.order.retain(|k| k != &key);
         inner.order.push_back(key.clone());
         inner.entries.insert(key, Entry { body, expires_at: now + self.ttl });
     }
@@ -227,6 +240,32 @@ mod tests {
         assert!(cache.get(&key("a")).is_none());
         assert!(cache.get(&key("b")).is_some());
         assert!(cache.get(&key("c")).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_stays_bounded_across_many_ttls() {
+        let max = 4;
+        let cache = SearchCache::new(Duration::from_secs(10), max);
+        for i in 0..200_usize {
+            cache.insert(key(&format!("q{i}")), Bytes::from_static(b"x"));
+            let _ = cache.get(&key(&format!("q{}", i.saturating_sub(3))));
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.order.len() <= max, "order grew to {}", inner.order.len());
+            assert_eq!(inner.order.len(), inner.entries.len());
+        }
+    }
+
+    #[test]
+    fn reinserting_a_live_key_keeps_one_order_slot() {
+        let cache = SearchCache::new(Duration::from_secs(60), 2);
+        cache.insert(key("a"), Bytes::from_static(b"1"));
+        cache.insert(key("b"), Bytes::from_static(b"2"));
+        cache.insert(key("a"), Bytes::from_static(b"3"));
+        cache.insert(key("c"), Bytes::from_static(b"4"));
+        assert!(cache.get(&key("b")).is_none());
+        assert_eq!(cache.get(&key("a")).as_deref(), Some(&b"3"[..]));
+        assert_eq!(cache.inner.lock().unwrap().order.len(), 2);
     }
 
     #[test]
