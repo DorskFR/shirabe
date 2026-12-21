@@ -23,19 +23,19 @@ use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Row};
 
+use crate::config::Config;
 use crate::queries;
 
 /// Run a trigram fuzzy-fallback search (used only when the FTS primary matched
-/// nothing), time-boxed to [`FUZZY_STATEMENT_TIMEOUT_MS`]. Hitting the cap
+/// nothing), time-boxed to [`SessionKnobs::fuzzy_timeout_ms`]. Hitting the cap
 /// yields no rows (SQLSTATE 57014) rather than erroring the whole request.
 #[tracing::instrument(skip_all, err(level = "info"))]
 async fn fetch_fuzzy(
     query: sqlx::query::Query<'_, Postgres, PgArguments>,
     conn: &mut PoolConnection<Postgres>,
+    knobs: SessionKnobs<'_>,
 ) -> Result<Vec<PgRow>, sqlx::Error> {
-    sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {FUZZY_STATEMENT_TIMEOUT_MS}")))
-        .execute(&mut **conn)
-        .await?;
+    set_statement_timeout(conn, knobs.fuzzy_timeout_ms()).await?;
     let result = match query.fetch_all(&mut **conn).await {
         Ok(rows) => Ok(rows),
         Err(e)
@@ -47,12 +47,48 @@ async fn fetch_fuzzy(
         Err(e) => Err(e),
     };
     // The pooled connection must not carry the tight cap into later queries.
-    let _ = sqlx::query(AssertSqlSafe(format!(
-        "SET statement_timeout = {DEFAULT_STATEMENT_TIMEOUT_MS}"
-    )))
-    .execute(&mut **conn)
-    .await;
+    let _ = set_statement_timeout(conn, knobs.statement_timeout_ms).await;
     result
+}
+
+/// `statement_timeout` as a bare integer is read by Postgres as milliseconds;
+/// an `i32` cannot carry SQL, so splicing it is injection-free.
+pub(crate) async fn set_statement_timeout(
+    conn: &mut sqlx::PgConnection,
+    ms: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {ms}"))).execute(conn).await?;
+    Ok(())
+}
+
+/// Per-connection session settings for search queries, taken from [`Config`].
+#[derive(Debug, Clone, Copy)]
+pub struct SessionKnobs<'a> {
+    /// `work_mem`, sanitised via [`sanitize_work_mem`] before use.
+    pub work_mem: &'a str,
+    /// `statement_timeout` in ms for the whole search session; `0` disables it.
+    pub statement_timeout_ms: i32,
+}
+
+impl<'a> SessionKnobs<'a> {
+    #[must_use]
+    pub fn from_config(config: &'a Config) -> Self {
+        Self {
+            work_mem: &config.search_work_mem,
+            statement_timeout_ms: config.statement_timeout_ms,
+        }
+    }
+
+    /// The fuzzy fallback's cap: [`FUZZY_STATEMENT_TIMEOUT_MS`], or the session
+    /// cap when that is tighter.
+    #[must_use]
+    pub const fn fuzzy_timeout_ms(self) -> i32 {
+        if self.statement_timeout_ms > 0 && self.statement_timeout_ms < FUZZY_STATEMENT_TIMEOUT_MS {
+            self.statement_timeout_ms
+        } else {
+            FUZZY_STATEMENT_TIMEOUT_MS
+        }
+    }
 }
 
 /// Default pg_trgm `%` cutoff for local search candidate filtering. Matches the
@@ -75,18 +111,10 @@ pub const IMDB_PROBE_MIN_THRESHOLD: f64 = 0.4;
 /// Fallback `work_mem` when the configured value sanitises to nothing.
 const DEFAULT_SEARCH_WORK_MEM: &str = "256MB";
 
-/// Per-connection `statement_timeout` (ms) for trigram search sessions (SHIB-19).
-///
-/// A runaway trigram query would otherwise run unbounded server-side and only die
-/// at the client's request cap; this caps it server-side so it fails fast with a
-/// clear Postgres error on the SAME connection that runs the search. Mirrors the
-/// `SHIRABE_STATEMENT_TIMEOUT_MS` config default.
-pub(crate) const DEFAULT_STATEMENT_TIMEOUT_MS: i64 = 10_000;
-
 /// Tighter `statement_timeout` (ms) for the trigram fuzzy fallback only: a KNN
 /// scan that hasn't answered in 3s will not answer well, and it must not hold
 /// the request for the full session cap.
-pub(crate) const FUZZY_STATEMENT_TIMEOUT_MS: i64 = 3_000;
+pub(crate) const FUZZY_STATEMENT_TIMEOUT_MS: i32 = 3_000;
 
 /// Clamp a configured similarity threshold to the IMDb probe floor
 /// ([`IMDB_PROBE_MIN_THRESHOLD`]). Pure so it is unit-testable.
@@ -260,23 +288,17 @@ pub fn is_thin_result(hits: &[ScoredHit]) -> bool {
 /// go lossy and recheck the heap), and `statement_timeout` (SHIB-19 — bound
 /// runaway queries server-side so they fail fast). `work_mem` cannot be bound as
 /// a parameter in `SET`, so the value is sanitised via [`sanitize_work_mem`]
-/// before splicing; `statement_timeout` is a fixed integer count of milliseconds
-/// ([`DEFAULT_STATEMENT_TIMEOUT_MS`]), so it is spliced directly (no injection
-/// surface).
+/// before splicing.
 pub async fn configure_search_session(
     conn: &mut PoolConnection<Postgres>,
     threshold: f64,
-    work_mem: &str,
+    knobs: SessionKnobs<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT set_limit($1)").bind(threshold as f32).execute(&mut **conn).await?;
-    sqlx::query(AssertSqlSafe(format!("SET work_mem = '{}'", sanitize_work_mem(work_mem))))
+    sqlx::query(AssertSqlSafe(format!("SET work_mem = '{}'", sanitize_work_mem(knobs.work_mem))))
         .execute(&mut **conn)
         .await?;
-    // `statement_timeout` as a bare integer is interpreted by Postgres as ms.
-    // Set on THIS connection so the search query below inherits the cap.
-    sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {DEFAULT_STATEMENT_TIMEOUT_MS}")))
-        .execute(&mut **conn)
-        .await?;
+    set_statement_timeout(conn, knobs.statement_timeout_ms).await?;
     // Searches return a handful of rows; when a generic plan's estimate crosses
     // jit_optimize_above_cost, LLVM compilation alone costs 300+ ms of CPU per
     // execution and never pays back.
@@ -295,10 +317,10 @@ async fn search_tmdb_id_index(
     kind: &str,
     limit: i64,
     threshold: f64,
-    work_mem: &str,
+    knobs: SessionKnobs<'_>,
 ) -> Result<Vec<ScoredHit>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    configure_search_session(&mut conn, threshold, work_mem).await?;
+    configure_search_session(&mut conn, threshold, knobs).await?;
     // FTS primary (SHIB-24); fall back to the trigram fuzzy query only when FTS
     // matched nothing (typos / partials), bounded by the session statement_timeout.
     let mut rows = sqlx::query(queries::SEARCH_TMDB_ID_INDEX)
@@ -311,6 +333,7 @@ async fn search_tmdb_id_index(
         rows = fetch_fuzzy(
             sqlx::query(queries::SEARCH_TMDB_ID_INDEX_FUZZY).bind(query).bind(kind).bind(limit),
             &mut conn,
+            knobs,
         )
         .await?;
     }
@@ -346,12 +369,12 @@ async fn search_imdb_titles(
     title_types: &[&str],
     limit: i64,
     threshold: f64,
-    work_mem: &str,
+    knobs: SessionKnobs<'_>,
 ) -> Result<Vec<ScoredHit>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     // The IMDb tables are probed with `%`, so the cutoff is clamped to the
     // probe floor — see [`IMDB_PROBE_MIN_THRESHOLD`] (SHIB-16).
-    configure_search_session(&mut conn, imdb_probe_threshold(threshold), work_mem).await?;
+    configure_search_session(&mut conn, imdb_probe_threshold(threshold), knobs).await?;
     // Candidate tconsts come from EITHER a basics-title match OR an akas-title
     // match (the akas GIN index carries the non-latin variants). We then take the
     // GREATEST similarity over primary/original/aka for the score. `$3` is a
@@ -372,6 +395,7 @@ async fn search_imdb_titles(
                 .bind(limit)
                 .bind(title_types),
             &mut conn,
+            knobs,
         )
         .await?;
     }
@@ -548,22 +572,15 @@ pub async fn local_tmdb_search(
     query: &str,
     kind: &str,
     limit: i64,
-    work_mem: &str,
+    knobs: SessionKnobs<'_>,
 ) -> Vec<ScoredHit> {
     // The two pools are separate databases; probe them concurrently so their
     // latencies (worst case: one fuzzy-fallback cap each) overlap instead of
     // stacking. Source order (tmdb before imdb) is preserved for merge_hits.
     let tmdb_search = async {
         if let Some(pool) = tmdb_pool {
-            match search_tmdb_id_index(
-                pool,
-                query,
-                kind,
-                limit,
-                LOCAL_SIMILARITY_THRESHOLD,
-                work_mem,
-            )
-            .await
+            match search_tmdb_id_index(pool, query, kind, limit, LOCAL_SIMILARITY_THRESHOLD, knobs)
+                .await
             {
                 Ok(hits) => return Some(hits),
                 Err(e) => tracing::warn!(error = %e, kind, "local tmdb_id_index search failed"),
@@ -574,15 +591,8 @@ pub async fn local_tmdb_search(
     let imdb_search = async {
         if let Some(pool) = imdb_pool {
             let types = imdb_title_types(kind);
-            match search_imdb_titles(
-                pool,
-                query,
-                types,
-                limit,
-                LOCAL_SIMILARITY_THRESHOLD,
-                work_mem,
-            )
-            .await
+            match search_imdb_titles(pool, query, types, limit, LOCAL_SIMILARITY_THRESHOLD, knobs)
+                .await
             {
                 // Cross-reference tconst hits to TMDB ids (via previously hydrated
                 // cache payloads) before merging, so an exact IMDb-akas match (e.g.
@@ -608,6 +618,17 @@ pub async fn local_tmdb_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn knobs(statement_timeout_ms: i32) -> SessionKnobs<'static> {
+        SessionKnobs { work_mem: "256MB", statement_timeout_ms }
+    }
+
+    #[test]
+    fn fuzzy_cap_never_exceeds_the_session_timeout() {
+        assert_eq!(knobs(10_000).fuzzy_timeout_ms(), FUZZY_STATEMENT_TIMEOUT_MS);
+        assert_eq!(knobs(500).fuzzy_timeout_ms(), 500);
+        assert_eq!(knobs(0).fuzzy_timeout_ms(), FUZZY_STATEMENT_TIMEOUT_MS, "0 = no session cap");
+    }
 
     fn hit(id: &str, score: i32, pop: Option<f64>) -> ScoredHit {
         ScoredHit { id: id.to_string(), name: id.to_string(), score, popularity: pop, adult: None }

@@ -37,7 +37,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
-use crate::search::{self, ScoredHit};
+use crate::search::{self, ScoredHit, SessionKnobs};
 use crate::sources::xref;
 use crate::telemetry::client::TracedSend;
 use crate::{AppState, images};
@@ -555,7 +555,7 @@ async fn search(state: &Arc<AppState>, kind: &str, params: &Value) -> Response {
         &query,
         kind,
         SEARCH_LIMIT,
-        &state.config.search_work_mem,
+        SessionKnobs::from_config(&state.config),
     )
     .await;
 

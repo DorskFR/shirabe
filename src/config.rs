@@ -93,13 +93,19 @@ pub struct Config {
     #[arg(long, env = "SHIRABE_SIMILARITY_THRESHOLD", default_value_t = 0.3)]
     pub similarity_threshold: f64,
 
-    /// Per-connection `statement_timeout` (milliseconds) applied to trigram search
-    /// sessions (SHIB-19). Without it a runaway query runs unbounded server-side and
-    /// only dies at the client's request cap; this makes it fail fast with a clear
-    /// Postgres error. Set on the SAME connection that runs the search (see
-    /// [`crate::search::configure_search_session`]).
-    #[arg(long, env = "SHIRABE_STATEMENT_TIMEOUT_MS", default_value_t = 10_000)]
-    pub statement_timeout_ms: i64,
+    /// Per-connection `statement_timeout` (milliseconds) applied to search
+    /// sessions; `0` disables it. Without it a runaway query runs unbounded
+    /// server-side and only dies at the client's request cap. Set on the SAME
+    /// connection that runs the search (see
+    /// [`crate::search::configure_search_session`]), and restored there after
+    /// the tighter fuzzy-fallback cap.
+    #[arg(
+        long,
+        env = "SHIRABE_STATEMENT_TIMEOUT_MS",
+        default_value_t = 10_000,
+        value_parser = clap::value_parser!(i32).range(0..)
+    )]
+    pub statement_timeout_ms: i32,
 
     /// Per-connection `work_mem` applied to trigram search sessions (SHIB-16).
     /// The default 4MB makes the GIN bitmap scan over the 58M-row
@@ -298,6 +304,16 @@ mod tests {
             &max_limit.to_string(),
         ])
         .config
+    }
+
+    #[test]
+    fn statement_timeout_rejects_negative_values() {
+        let parse = |v: &str| {
+            Cli::try_parse_from(["shirabe", "--database-url", "x", "--statement-timeout-ms", v])
+        };
+        assert_eq!(parse("2500").unwrap().config.statement_timeout_ms, 2500);
+        assert_eq!(parse("0").unwrap().config.statement_timeout_ms, 0);
+        assert!(parse("-1").is_err());
     }
 
     #[test]

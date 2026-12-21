@@ -9,6 +9,8 @@ use common::{
     ABSENT_MBID, ARTIST_MBID, RECORDING_MBID, RELEASE_GROUP_MBID, RELEASE_MBID, get, mb_fixture_db,
     state_with_db,
 };
+use shirabe::repo;
+use shirabe::search::SessionKnobs;
 
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
@@ -330,4 +332,21 @@ async fn recording_search_media_carry_only_the_matched_track() {
     assert_eq!(tracks.len(), 1, "only the matched recording's track");
     assert_eq!(tracks[0]["position"], 2);
     assert_eq!(tracks[0]["recording"]["id"], RECORDING_MBID);
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn search_session_uses_the_configured_statement_timeout() {
+    let db = mb_fixture_db().await;
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&db).await.unwrap();
+    let knobs = SessionKnobs { work_mem: "64MB", statement_timeout_ms: 4321 };
+
+    // "seasid" misses the FTS primary, so the fuzzy fallback runs and must
+    // restore the configured cap rather than a built-in default.
+    let (count, _) = repo::search_artists(&pool, "seasid", 5, 0, 0.3, knobs).await.unwrap();
+    assert_eq!(count, 1, "fuzzy fallback path ran");
+
+    let timeout: String =
+        sqlx::query_scalar("SHOW statement_timeout").fetch_one(&pool).await.unwrap();
+    assert_eq!(timeout, "4321ms");
 }
