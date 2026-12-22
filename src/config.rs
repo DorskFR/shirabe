@@ -274,6 +274,10 @@ pub struct Config {
     )]
     pub fanart_api_base: String,
 
+    /// Upstream LRCLIB API base. Override only for tests against a mock upstream.
+    #[arg(long, env = "LRCLIB_API_BASE", default_value = "https://lrclib.net/api", hide = true)]
+    pub lrclib_api_base: String,
+
     /// Test-only escape hatch for the `/_ia` byte layer: allow private/loopback
     /// hosts and fetch over plain http, so a local mock upstream is reachable.
     /// MUST stay off in any real deployment (opens the proxy to private hosts).

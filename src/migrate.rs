@@ -17,7 +17,10 @@ use crate::config::Config;
 use crate::db::connect;
 
 /// Embedded migration SQL for the `shirabe` coordination DB.
-const SHIRABE_SQL: &[&str] = &[include_str!("../migrations/shirabe/0001_init.sql")];
+const SHIRABE_SQL: &[&str] = &[
+    include_str!("../migrations/shirabe/0001_init.sql"),
+    include_str!("../migrations/shirabe/0002_lrclib.sql"),
+];
 /// Embedded migration SQL for the `imdb` bulk-mirror DB (applied in file order).
 const IMDB_SQL: &[&str] = &[
     include_str!("../migrations/imdb/0001_imdb_tables.sql"),

@@ -168,6 +168,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/tmdb", facades::tmdb::router())
         .merge(facades::fanart::router())
         .nest("/fanart", facades::fanart::router())
+        .merge(facades::lrclib::router())
         .merge(facades::coverart::router(&state))
         .nest("/coverart", facades::coverart::router(&state));
 
