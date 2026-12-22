@@ -33,13 +33,13 @@ async fn redirect_location_is_rewritten_to_local_ia() {
             ResponseTemplate::new(307)
                 .insert_header("location", "https://archive.org/download/mbid-x/front.jpg"),
         )
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
 
     let dir = tempfile::tempdir().unwrap();
     let st = coverart_state(&server.uri(), &dir, false);
-    for mount in ["", "/coverart"] {
+    for (mount, cache) in [("", "MISS"), ("/coverart", "HIT"), ("", "HIT")] {
         let resp = send(
             &st,
             "GET",
@@ -52,7 +52,26 @@ async fn redirect_location_is_rewritten_to_local_ia() {
             "/_ia/archive.org/download/mbid-x/front.jpg",
             "mount {mount:?}"
         );
-        assert_eq!(resp.headers().get("x-cache-status").unwrap(), "MISS");
+        assert_eq!(resp.headers().get("x-cache-status").unwrap(), cache);
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_to_a_refused_host_is_not_cached() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release/33333333-3333-4333-8333-333333333333/back"))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("location", "https://evil.example/x.jpg"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = coverart_state(&server.uri(), &dir, false);
+    for _ in 0..2 {
+        let resp = send(&st, "GET", "/release/33333333-3333-4333-8333-333333333333/back").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
 

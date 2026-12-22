@@ -33,3 +33,4 @@ pub mod coverart;
 pub mod fanart;
 pub mod tmdb;
 pub mod tvdb;
+mod upstream;

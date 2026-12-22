@@ -38,7 +38,7 @@ MusicBrainz ws/2 queries hit the local mirror, so musicbrainz.org's 1 request/se
 courtesy limit does not apply.
 
 Cross-provider IDs are surfaced **inside** the native shapes (TMDB
-`external_ids.imdb_id`, TVDB `remoteIds`), backed by `shirabe.xref` — existing
+`external_ids.imdb_id`, TVDB `remoteIds`) — existing
 client parsing picks them up with no new endpoint.
 
 ### 1.1 Alias matrix
@@ -76,8 +76,8 @@ failures:
 | Facade | Shape | Statuses |
 |---|---|---|
 | MusicBrainz `/ws/2` | `{ "error": "<message>" }` (MB's shape) | 400 bad query/MBID/malformed `limit`/`offset`, 404 not found, 500 DB error |
-| TMDB `/3` | `{ "status_code": <n>, "status_message": "…" }` | 400 (code 22/34), 502 upstream (code 11), 503 not configured (code 7) |
-| TheTVDB `/v4` | `{ "status": "failure", "message": "…" }` | 400 invalid id/season type/language/season/page, 502 upstream, 503 not configured |
+| TMDB `/3` | `{ "status_code": <n>, "status_message": "…" }` | 400 (code 22/34), **404 unknown id** (upstream body, or code 34; remembered for 6 h), 429 (code 25, upstream `Retry-After`), 502 upstream (code 11), 503 not configured (code 7) |
+| TheTVDB `/v4` | `{ "status": "failure", "message": "…" }` | 400 invalid id/season type/language/season/page, **404 unknown id** (remembered for 6 h), 429 (upstream `Retry-After`), 502 upstream, 503 not configured |
 | fanart.tv `/v3` | `{ "status": "error", "error message": "…" }` — but an upstream **404 passes through** with the upstream body (authoritative "no artwork", safe to negative-cache) | 400 invalid id (not alphanumeric/hyphen), 404 passthrough, 502 upstream, 503 not configured |
 | Cover Art `/release`, `/_ia` | plain-text bodies | 403 forbidden host (not on the `/_ia` allowlist), 502 upstream (`upstream error`, `upstream body error`, `upstream body too large`, `upstream body is not an image`) |
 
@@ -163,7 +163,7 @@ send any apikey/pin; Shirabe mints its own opaque token and uses the server-side
 key upstream. Any `Authorization: Bearer <token>` is accepted on non-login
 calls. Each data handler serves a fresh row from `tvdb_cache`
 (TTL `TVDB_CACHE_TTL_DAYS`, default 7d) when present, otherwise fetches upstream
-once, caches, and self-links `remoteIds` into `shirabe.xref`.
+once and caches the payload.
 
 | Endpoint | Shape consumers parse |
 |---|---|
@@ -184,8 +184,7 @@ Ids are accepted as bare integers (`1396`) or prefixed slugs (`series-1396`,
 
 Default upstream base `https://api.themoviedb.org/3`. The `api_key` query param
 is **accepted and ignored**. Each handler is cache-first against `tmdb_cache`
-(TTL `TMDB_CACHE_TTL_DAYS`, default 7d); detail fetches self-link
-`external_ids` into `shirabe.xref`.
+(TTL `TMDB_CACHE_TTL_DAYS`, default 7d).
 
 | Endpoint | Shape consumers parse |
 |---|---|
@@ -243,7 +242,7 @@ Two layers:
   `SHIRABE_COVERART_UPSTREAM_BASE` (default `https://coverartarchive.org`). CAA
   answers image requests with a 3xx to archive.org; the redirect is NOT followed
   server-side — its `Location` is rewritten to the local `/_ia/<host>/<path>`
-  form, so the client comes back through the proxy for the bytes. Non-redirect
+  form, so the client comes back through the proxy for the bytes. Redirects and
   200/404 bodies (JSON manifests) are disk-cached with a short TTL (300 s).
 - **Byte layer** — `GET /_ia/{host}/{*path}` streams `https://<host>/<path>`,
   bouncing any further CDN redirect back through `/_ia/`, and caches bytes on
@@ -284,12 +283,9 @@ so CAA never sees it.
 
 ## 7. Cross-ID model
 
-Cross-provider IDs are populated from `shirabe.xref` (Wikidata-bridged:
-IMDb P345 ↔ TMDB P4947/P4983 ↔ TVDB P12196/P4835 ↔ MusicBrainz P434/5/6) plus
-per-record `remote_ids`/`external_ids` returned during TVDB/TMDB hydration, and
-surfaced inside the native shapes above (TMDB `external_ids.imdb_id`, TVDB
-`remoteIds`). No dedicated xref endpoint is part of the consumer-facing
-contract.
+Cross-provider IDs are the ones each provider returns with a record, inside the
+native shapes above (TMDB `external_ids.imdb_id`, TVDB `remoteIds`). There is no
+cross-ID endpoint.
 
 ## 8. Storage model — one Postgres database per provider
 
@@ -299,7 +295,7 @@ multiple schemas:
 | Database      | Env var                | Mode      | Holds |
 |---------------|------------------------|-----------|-------|
 | `musicbrainz` | `DATABASE_URL`         | read-only | the synced MB mirror (`musicbrainz` schema); never written |
-| `shirabe`     | `SHIRABE_DATABASE_URL` | writable  | coordination data: `shirabe.source`, `shirabe.xref`, `shirabe.image_cache` |
+| `shirabe`     | `SHIRABE_DATABASE_URL` | writable  | coordination data: `shirabe.source`, `shirabe.image_cache` |
 | `imdb`        | `IMDB_DATABASE_URL`    | writable  | the bulk IMDb TSV mirror (`imdb_*` tables) |
 | `tmdb`        | `TMDB_DATABASE_URL`    | writable  | `tmdb_cache` + `tmdb_id_index` |
 | `tvdb`        | `TVDB_DATABASE_URL`    | writable  | `tvdb_cache` |
@@ -334,8 +330,7 @@ Base tables in the `shirabe` database (`migrations/shirabe/0001_init.sql`; the
 
 - `shirabe.source(name PK, ingest_mode, last_refresh_at, status, detail jsonb)` —
   per-source registry/health.
-- `shirabe.xref(wikidata_qid, source, external_id, PK(source, external_id))` +
-  index on `wikidata_qid`.
+- `shirabe.xref`: no longer written or read; kept with its old rows.
 - `shirabe.image_cache(source, external_id, kind, remote_url, caache_url,
   fetched_at)` — artwork → proxy URL mapping.
 

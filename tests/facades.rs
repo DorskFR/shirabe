@@ -343,6 +343,55 @@ async fn fanart_404_passes_through_and_5xx_becomes_502() {
     assert!(body["albums"].is_object());
 }
 
+#[tokio::test]
+async fn an_unknown_id_is_404_and_a_rate_limit_429_in_the_provider_shape() {
+    let server = MockServer::start().await;
+    tvdb_login_mock().mount(&server).await;
+    let gone =
+        |p: &str| Mock::given(method("GET")).and(path(p)).respond_with(ResponseTemplate::new(404));
+    let busy = |p: &str| {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+    };
+    for p in ["/movie/1", "/tv/1/season/1", "/series/1", "/movies/1/extended"] {
+        gone(p).mount(&server).await;
+    }
+    for p in ["/movie/2", "/series/2"] {
+        busy(p).mount(&server).await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/movie/3"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let st = state(&[
+        "--tmdb-api-key",
+        "test-key",
+        "--tmdb-api-base",
+        &server.uri(),
+        "--tvdb-api-key",
+        "real-key",
+        "--tvdb-api-base",
+        &server.uri(),
+    ]);
+    for p in ["/3/movie/1", "/3/tv/1/season/1"] {
+        let (status, body) = get(&st, p).await;
+        assert_eq!((status, &body["status_code"]), (StatusCode::NOT_FOUND, &json!(34)), "{p}");
+    }
+    for p in ["/v4/series/1", "/v4/movies/1"] {
+        let (status, body) = get(&st, p).await;
+        assert_eq!((status, &body["status"]), (StatusCode::NOT_FOUND, &json!("failure")), "{p}");
+    }
+    for p in ["/3/movie/2", "/v4/series/2"] {
+        let resp = send(&st, "GET", p).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{p}");
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "7", "{p}");
+    }
+    let (status, _) = get(&st, "/3/movie/3").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "a refused server key is not the client's fault");
+}
+
 // ── DB-gated cache-first round trips ──
 
 #[tokio::test]
@@ -532,4 +581,51 @@ async fn tvdb_login_route_never_proxies_client_credentials() {
         server.received_requests().await.unwrap().is_empty(),
         "/v4/login must mint locally, never call upstream"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_missing_title_and_an_ignored_section_are_asked_upstream_once() {
+    let films = provider_db("tmdb").await;
+    let series = provider_db("tvdb").await;
+    let server = MockServer::start().await;
+    tvdb_login_mock().mount(&server).await;
+    for p in ["/movie/404", "/series/404"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/movie/603"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603, "title": "The Matrix", "external_ids": {}, "release_dates": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let st = state(&[
+        "--tmdb-api-key",
+        "test-key",
+        "--tmdb-api-base",
+        &server.uri(),
+        "--tmdb-database-url",
+        &films,
+        "--tvdb-api-key",
+        "real-key",
+        "--tvdb-api-base",
+        &server.uri(),
+        "--tvdb-database-url",
+        &series,
+    ]);
+    for round in 1..=2 {
+        for p in ["/3/movie/404", "/v4/series/404"] {
+            assert_eq!(get(&st, p).await.0, StatusCode::NOT_FOUND, "{p} round {round}");
+        }
+        let (status, body) = get(&st, "/3/movie/603?append_to_response=bogus").await;
+        assert_eq!(status, StatusCode::OK, "round {round}");
+        assert!(body.get("_shirabe_absent_appends").is_none(), "round {round}: {body}");
+    }
 }

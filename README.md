@@ -17,9 +17,6 @@ flowchart LR
   shirabe -->|"/v3"| fanart["fanart.tv<br/>lazy cache<br/>webservice.fanart.tv"]
   shirabe -->|"/release, /_ia"| caa["Cover Art Archive<br/>redirects + byte cache<br/>coverartarchive.org"]
   tmdb -.->|"search"| imdb["IMDb<br/>bulk dump<br/>datasets.imdbws.com"]
-  tvdb -.->|"search"| imdb
-  tmdb -.->|"ids"| xref[(xref)]
-  tvdb -.->|"ids"| xref
 ```
 
 ```console
@@ -36,7 +33,7 @@ $ curl -s 'localhost:8800/ws/2/artist?query=seaside%20radoi' | jq '.artists[0] |
 }
 ```
 
-`score` is trigram similarity scaled to 0-100. Each API keeps its native paths and JSON shapes, so existing clients only change their base URL; ws/2 search runs on `pg_trgm` instead of SOLR. TMDB and TheTVDB searches also consult a local IMDb title index, and cross-provider ids from their payloads go into an `xref` table.
+`score` is trigram similarity scaled to 0-100. Each API keeps its native paths and JSON shapes, so existing clients only change their base URL; ws/2 search runs on `pg_trgm` instead of SOLR. TMDB searches also consult a local IMDb title index.
 
 ## Quick start
 

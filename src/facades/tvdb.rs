@@ -14,10 +14,11 @@
 //! the upstream v4 JSON shapes. Each data handler is cache-first: it serves a fresh
 //! row from `tvdb_cache` (in the dedicated `tvdb` DB; TTL = `TVDB_CACHE_TTL_DAYS`,
 //! default 7d) when present, otherwise calls the v4 API once with the in-memory
-//! server bearer, stores the payload, and self-links any returned `remoteIds` into
-//! `shirabe.xref` via
-//! [`xref::upsert_xref`]. A second identical call is served from cache and never
-//! hits upstream.
+//! server bearer and stores the payload. A second identical call is served from
+//! cache and never hits upstream.
+//!
+//! An upstream 404 passes through as 404 and is remembered for six hours; a 429
+//! passes through with its `Retry-After`; every other failure is a 502.
 //!
 //! `name`, `aliases`, and `translations` are preserved verbatim in the cached
 //! payload so non-latin names survive (Kusaritoi scores against these).
@@ -39,7 +40,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
-use crate::sources::xref;
+use super::upstream::{MISS_TTL_SECS, UpstreamError, rate_limited, read_json};
 use crate::telemetry::client::TracedSend;
 use crate::{AppState, images, search};
 
@@ -124,12 +125,6 @@ const fn tvdb_pool(state: &AppState) -> Option<&PgPool> {
     state.pools.tvdb.as_ref()
 }
 
-/// The writable `shirabe` coordination pool (for `shirabe.xref` self-linking), or
-/// `None` when `SHIRABE_DATABASE_URL` is unset.
-const fn shirabe_pool(state: &AppState) -> Option<&PgPool> {
-    state.pools.shirabe.as_ref()
-}
-
 /// Fetch a fresh cached payload for `(id, kind)`, honouring the configured TTL.
 /// The freshness test is done in SQL (`fetched_at` vs `now()`). Returns `None` on
 /// miss / stale / no pool.
@@ -140,20 +135,42 @@ async fn cache_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
     hit
 }
 
+/// A remembered 404 for `(id, kind)`, stored under its own kind.
+async fn miss_get(state: &AppState, id: i64, kind: &str) -> Option<Response> {
+    let ttl = MISS_TTL_SECS.min(state.config.tvdb_cache_ttl_days * 86_400);
+    let body = cache_read(state, id, &miss_kind(kind), ttl).await?;
+    Some(failure_response(UpstreamError::NotFound(Some(body).filter(Value::is_object))))
+}
+
+/// The answer to a failed upstream call. A 404 is remembered.
+async fn failed(state: &AppState, id: i64, kind: &str, err: UpstreamError) -> Response {
+    if let UpstreamError::NotFound(body) = &err {
+        cache_put(state, id, &miss_kind(kind), body.as_ref().unwrap_or(&Value::Null)).await;
+    }
+    failure_response(err)
+}
+
+fn miss_kind(kind: &str) -> String {
+    format!("{kind}_404")
+}
+
 async fn cache_lookup(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    cache_read(state, id, kind, state.config.tvdb_cache_ttl_days * 86_400).await
+}
+
+async fn cache_read(state: &AppState, id: i64, kind: &str, ttl_secs: i64) -> Option<Value> {
     let pool = tvdb_pool(state)?;
-    let ttl_days = state.config.tvdb_cache_ttl_days;
-    if ttl_days <= 0 {
+    if ttl_secs <= 0 {
         return None;
     }
     let row = sqlx::query(
         "SELECT payload FROM tvdb_cache
          WHERE id = $1 AND kind = $2
-           AND fetched_at >= now() - ($3 || ' days')::interval",
+           AND fetched_at >= now() - ($3 || ' seconds')::interval",
     )
     .bind(id)
     .bind(kind)
-    .bind(ttl_days.to_string())
+    .bind(ttl_secs.to_string())
     .fetch_optional(pool)
     .await
     .ok()??;
@@ -207,52 +224,6 @@ fn is_path_token(raw: &str) -> bool {
     !raw.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Extract `remoteIds` from a hydrated v4 payload and self-link them into
-/// `shirabe.xref`, so a TVDB id resolves to its sibling provider ids. Best-effort.
-///
-/// A v4 `remoteIds` entry looks like `{ "id": "tt0903747", "type": 2,
-/// "sourceName": "IMDB" }`. We map known `sourceName`s to xref source tags and
-/// always record the TVDB id itself.
-#[tracing::instrument(skip_all, fields(tvdb.id))]
-async fn self_link_remote_ids(state: &AppState, tvdb_id: i64, payload: &Value) {
-    let Some(pool) = shirabe_pool(state) else {
-        return;
-    };
-    let mut rows: Vec<(Option<String>, String, String)> = Vec::new();
-    // The TVDB id itself → `tvdb` source tag (matches xref.rs).
-    rows.push((None, "tvdb".to_string(), tvdb_id.to_string()));
-
-    // `remoteIds` may sit at the payload top level or under `data`.
-    let remote_ids = payload
-        .get("remoteIds")
-        .or_else(|| payload.get("data").and_then(|d| d.get("remoteIds")))
-        .and_then(Value::as_array);
-    if let Some(entries) = remote_ids {
-        for entry in entries {
-            let Some(id) = entry.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let source =
-                entry.get("sourceName").and_then(Value::as_str).map(str::to_ascii_lowercase);
-            let tag = match source.as_deref() {
-                Some(s) if s.contains("imdb") => Some("imdb"),
-                Some(s) if s.contains("themoviedb") || s.contains("tmdb") => {
-                    // TheTVDB does not disambiguate movie vs tv here; default to tv.
-                    Some("tmdb_tv")
-                }
-                _ => None,
-            };
-            if let Some(tag) = tag {
-                rows.push((None, tag.to_string(), id.to_string()));
-            }
-        }
-    }
-
-    if let Err(e) = xref::upsert_xref(pool, &rows).await {
-        tracing::warn!(error = %e, "tvdb remote-id self-link failed");
-    }
-}
-
 /// Perform an upstream TheTVDB v4 GET with the in-memory server bearer, returning
 /// the parsed JSON body. `path` is the endpoint path under the configured API base
 /// (no leading slash); `extra` are query pairs. Refreshes the token once on a 401
@@ -262,7 +233,7 @@ async fn upstream_get(
     state: &Arc<AppState>,
     path: &str,
     extra: &[(&str, String)],
-) -> Result<Value, String> {
+) -> Result<Value, UpstreamError> {
     let client = crate::http::client_builder()
         .user_agent(concat!("shirabe/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -285,13 +256,23 @@ async fn upstream_get(
             bearer = state.tvdb_tokens.force_refresh(&state.config).await?;
             continue;
         }
-        let resp =
-            resp.error_for_status().map_err(|e| format!("upstream status: {}", e.without_url()))?;
-        let bytes =
-            resp.bytes().await.map_err(|e| format!("upstream body: {}", e.without_url()))?;
-        return serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("upstream json: {e}"));
+        return read_json(resp).await;
     }
-    Err("upstream auth retry exhausted".to_string())
+    Err(UpstreamError::Other("upstream auth retry exhausted".to_string()))
+}
+
+fn failure_response(err: UpstreamError) -> Response {
+    match err {
+        UpstreamError::NotFound(body) => body.map_or_else(
+            || tvdb_failure(StatusCode::NOT_FOUND, "NotFoundException: not found"),
+            |body| (StatusCode::NOT_FOUND, Json(body)).into_response(),
+        ),
+        UpstreamError::RateLimited { retry_after } => rate_limited(
+            tvdb_failure(StatusCode::TOO_MANY_REQUESTS, "TheTVDB rate limit reached"),
+            retry_after,
+        ),
+        UpstreamError::Other(_) => tvdb_failure(StatusCode::BAD_GATEWAY, "TheTVDB upstream error"),
+    }
 }
 
 /// `POST /v4/login` — accept any client apikey/pin and mint a Shirabe token.
@@ -314,14 +295,6 @@ async fn login(State(state): State<Arc<AppState>>) -> Response {
 /// The opaque token `/v4/login` mints. Constant for the single-tenant homelab; it
 /// never embeds the real upstream key/PIN.
 const SHIRABE_TOKEN: &str = "shirabe-tvdb-token";
-
-/// Max local hits to consider when probing the local index for a TVDB search.
-const SEARCH_LIMIT: i64 = 20;
-
-/// Map a TheTVDB search `type` to the IMDb `title_type`s used for the local probe.
-fn imdb_kind(search_type: &str) -> &'static str {
-    if search_type == "movie" { "movie" } else { "tv" }
-}
 
 /// Merge a live TheTVDB `{data:[…]}` payload into `data`, deduping by `tvdb_id`.
 /// Existing (local-cache-sourced) entries take precedence.
@@ -346,10 +319,9 @@ fn merge_live_data(data: &mut Vec<Value>, live: &Value) {
 /// `GET /v4/search?type=series&query=` → `{data:[{tvdb_id,name,year,aliases,
 /// translations,…}]}`.
 ///
-/// Local-first: probe the local index (IMDb akas → non-latin resolution, e.g.
-/// 銀魂 → Gintama) FIRST; on a thin/empty local result fall through to the live
-/// v4 API and MERGE by `tvdb_id`. `name`/`aliases`/`translations` are preserved
-/// verbatim so Kusaritoi can score against the native + non-latin variants.
+/// Always the live v4 API on a cache miss: the local index has no `tvdb_id`.
+/// `name`/`aliases`/`translations` are preserved verbatim so Kusaritoi can score
+/// against the native + non-latin variants.
 #[tracing::instrument(skip_all, fields(search.query = tracing::field::Empty, search.type = tracing::field::Empty))]
 async fn search(State(state): State<Arc<AppState>>, Query(params): Query<Value>) -> Response {
     let Some(raw) = params.get("query").and_then(Value::as_str) else {
@@ -371,27 +343,6 @@ async fn search(State(state): State<Arc<AppState>>, Query(params): Query<Value>)
         return Json(cached).into_response();
     }
 
-    // Probe the local index. TheTVDB native results require a real `tvdb_id`, which
-    // the IMDb mirror cannot supply, so the local probe is used to decide whether a
-    // strong match already exists (and for non-latin resolution diagnostics); the
-    // emitted native records still come from the cache/live merge. A non-thin local
-    // result means a confident match exists in the deployed index.
-    let local_hits = search::local_tmdb_search(
-        state.pools.imdb.as_ref(),
-        state.pools.tmdb.as_ref(),
-        query,
-        imdb_kind(&search_type),
-        SEARCH_LIMIT,
-        search::SessionKnobs::from_config(&state.config),
-    )
-    .await;
-    let local_thin = search::is_thin_result(&local_hits);
-    tracing::debug!(query, local_hits = local_hits.len(), local_thin, "tvdb local probe");
-
-    // Local IMDb hits cannot be emitted as native tvdb records, so we always need
-    // the live API (or cache) for the result shape; on a non-thin local result the
-    // live call is still made to obtain tvdb_ids, then merged. When no key is
-    // configured we degrade gracefully.
     if state.config.tvdb_api_key.is_none() {
         return not_configured();
     }
@@ -410,7 +361,7 @@ async fn search(State(state): State<Arc<AppState>>, Query(params): Query<Value>)
         }
         Err(e) => {
             tracing::warn!(error = %e, "tvdb search upstream failed");
-            tvdb_failure(StatusCode::BAD_GATEWAY, "TheTVDB upstream error")
+            failure_response(e)
         }
     }
 }
@@ -428,6 +379,9 @@ async fn series_detail(state: &Arc<AppState>, id_raw: &str, extended: bool) -> R
         rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut cached);
         return Json(cached).into_response();
     }
+    if let Some(miss) = miss_get(state, id, cache_kind).await {
+        return miss;
+    }
     if state.config.tvdb_api_key.is_none() {
         return not_configured();
     }
@@ -436,13 +390,12 @@ async fn series_detail(state: &Arc<AppState>, id_raw: &str, extended: bool) -> R
     match upstream_get(state, &path, &[]).await {
         Ok(mut payload) => {
             cache_put(state, id, cache_kind, &payload).await;
-            self_link_remote_ids(state, id, &payload).await;
             rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
             Json(payload).into_response()
         }
         Err(e) => {
             tracing::warn!(error = %e, id, extended, "tvdb series upstream failed");
-            tvdb_failure(StatusCode::BAD_GATEWAY, "TheTVDB upstream error")
+            failed(state, id, cache_kind, e).await
         }
     }
 }
@@ -518,6 +471,9 @@ async fn episodes(
         rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut cached);
         return Json(cached).into_response();
     }
+    if let Some(miss) = miss_get(state, cache_id, cache_kind).await {
+        return miss;
+    }
     if state.config.tvdb_api_key.is_none() {
         return not_configured();
     }
@@ -538,7 +494,7 @@ async fn episodes(
         }
         Err(e) => {
             tracing::warn!(error = %e, id, "tvdb episodes upstream failed");
-            tvdb_failure(StatusCode::BAD_GATEWAY, "TheTVDB upstream error")
+            failed(state, cache_id, cache_kind, e).await
         }
     }
 }
@@ -567,22 +523,24 @@ async fn movie(State(state): State<Arc<AppState>>, Path(id_raw): Path<String>) -
         rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut cached);
         return Json(cached).into_response();
     }
+    if let Some(miss) = miss_get(&state, id, cache_kind).await {
+        return miss;
+    }
     if state.config.tvdb_api_key.is_none() {
         return not_configured();
     }
 
-    // The extended movie record carries remoteIds for cross-linking.
+    // The extended movie record carries remoteIds, which consumers read.
     let path = format!("movies/{id}/extended");
     match upstream_get(&state, &path, &[]).await {
         Ok(mut payload) => {
             cache_put(&state, id, cache_kind, &payload).await;
-            self_link_remote_ids(&state, id, &payload).await;
             rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
             Json(payload).into_response()
         }
         Err(e) => {
             tracing::warn!(error = %e, id, "tvdb movie upstream failed");
-            tvdb_failure(StatusCode::BAD_GATEWAY, "TheTVDB upstream error")
+            failed(&state, id, cache_kind, e).await
         }
     }
 }
@@ -834,14 +792,6 @@ mod tests {
         assert_eq!(ids, vec!["series-81797", "series-1396", "4242"]);
         // The locally-present entry kept its own name (live dup did not overwrite).
         assert_eq!(data[0]["name"], "One Piece");
-    }
-
-    /// A series search `type` probes the IMDb `tv` kinds; `movie` probes `movie`.
-    #[test]
-    fn imdb_kind_maps_search_type() {
-        assert_eq!(imdb_kind("series"), "tv");
-        assert_eq!(imdb_kind("movie"), "movie");
-        assert_eq!(imdb_kind("anything-else"), "tv");
     }
 
     /// Absolute TheTVDB artwork URLs (top-level and in nested artworks arrays) are

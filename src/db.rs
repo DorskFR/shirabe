@@ -19,7 +19,7 @@ pub fn connect_lazy(database_url: &str, max_connections: u32) -> Result<PgPool, 
 ///
 /// - `musicbrainz` — the required, READ-ONLY MusicBrainz mirror (`DATABASE_URL`).
 /// - `shirabe` — the optional WRITABLE coordination DB (`SHIRABE_DATABASE_URL`):
-///   the `shirabe.source` registry, `xref`, `image_cache`.
+///   the `shirabe.source` registry, `image_cache`.
 /// - `imdb` — the optional WRITABLE IMDb bulk-mirror DB (`IMDB_DATABASE_URL`).
 /// - `tmdb` — the optional WRITABLE TMDB cache/index DB (`TMDB_DATABASE_URL`):
 ///   `tmdb_cache` + `tmdb_id_index`.

@@ -17,7 +17,6 @@ pub mod imdb_index;
 pub mod musicbrainz;
 pub mod tmdb;
 pub mod tvdb;
-pub mod xref;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -32,8 +32,7 @@ consumer applications that only need a few ws/2 endpoints.
 - `src/facades/` — native-shape provider facades: `tmdb.rs` (`/3`), `tvdb.rs`
   (`/v4`), `fanart.rs` (`/v3`), `coverart.rs` (`/release`, `/release-group`, `/_ia`).
 - `src/sources/` — the `Source` trait + `Registry`, one ingest source per
-  provider (`musicbrainz`, `imdb` + `imdb_index`, `tmdb`, `tvdb`, `fanart`) and
-  the `xref` cross-id store.
+  provider (`musicbrainz`, `imdb` + `imdb_index`, `tmdb`, `tvdb`, `fanart`).
 - `src/images.rs` — artwork URL rewriting through `caache` / `/_ia`.
 - `src/migrate.rs` — `shirabe migrate <db>`: embedded, idempotent migrations for
   the writable DBs.

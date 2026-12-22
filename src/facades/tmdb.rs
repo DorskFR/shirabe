@@ -13,10 +13,11 @@
 //!
 //! Each handler is cache-first: it serves a fresh row from `tmdb_cache` (in the
 //! dedicated `tmdb` DB; TTL = `TMDB_CACHE_TTL_DAYS`, default 7d) when present,
-//! otherwise calls the TMDB v3 API once with the held key, stores the payload,
-//! and self-links any returned `external_ids` (imdb_id, …) into `shirabe.xref` via
-//! [`xref::upsert_xref`]. A second identical call is served from cache and
-//! never hits upstream.
+//! otherwise calls the TMDB v3 API once with the held key and stores the payload.
+//! A second identical call is served from cache and never hits upstream.
+//!
+//! An upstream 404 passes through as 404 and is remembered for six hours; a 429
+//! passes through with its `Retry-After`; every other failure is a 502.
 //!
 //! Detail lookups union the client's `append_to_response` with the facade's own
 //! per-kind set; a cached payload is served only when it carries every append
@@ -37,8 +38,8 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
+use super::upstream::{MISS_TTL_SECS, UpstreamError, rate_limited, read_json};
 use crate::search::{self, ScoredHit, SessionKnobs};
-use crate::sources::xref;
 use crate::telemetry::client::TracedSend;
 use crate::{AppState, images};
 
@@ -141,12 +142,6 @@ const fn tmdb_pool(state: &AppState) -> Option<&PgPool> {
     state.pools.tmdb.as_ref()
 }
 
-/// The writable `shirabe` coordination pool (for `shirabe.xref` self-linking), or
-/// `None` when `SHIRABE_DATABASE_URL` is unset.
-const fn shirabe_pool(state: &AppState) -> Option<&PgPool> {
-    state.pools.shirabe.as_ref()
-}
-
 /// Fetch a fresh cached payload for `(id, kind)`, honouring the configured TTL.
 /// The freshness test is done in SQL (`fetched_at` vs `now()`), so no timestamp
 /// type needs decoding client-side. Returns `None` on miss / stale / no pool.
@@ -157,21 +152,42 @@ async fn cache_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
     hit
 }
 
+/// A remembered 404 for `(id, kind)`, stored under its own kind.
+async fn miss_get(state: &AppState, id: i64, kind: &str) -> Option<Response> {
+    let ttl = MISS_TTL_SECS.min(state.config.tmdb_cache_ttl_days * 86_400);
+    let body = cache_read(state, id, &miss_kind(kind), ttl).await?;
+    Some(failure_response(UpstreamError::NotFound(Some(body).filter(Value::is_object))))
+}
+
+/// The answer to a failed upstream call. A 404 is remembered.
+async fn failed(state: &AppState, id: i64, kind: &str, err: UpstreamError) -> Response {
+    if let UpstreamError::NotFound(body) = &err {
+        cache_put(state, id, &miss_kind(kind), body.as_ref().unwrap_or(&Value::Null)).await;
+    }
+    failure_response(err)
+}
+
+fn miss_kind(kind: &str) -> String {
+    format!("{kind}_404")
+}
+
 async fn cache_lookup(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    cache_read(state, id, kind, state.config.tmdb_cache_ttl_days * 86_400).await
+}
+
+async fn cache_read(state: &AppState, id: i64, kind: &str, ttl_secs: i64) -> Option<Value> {
     let pool = tmdb_pool(state)?;
-    let ttl_days = state.config.tmdb_cache_ttl_days;
-    if ttl_days <= 0 {
+    if ttl_secs <= 0 {
         return None;
     }
-    // `$3` days TTL; only return the row when still within the window.
     let row = sqlx::query(
         "SELECT payload FROM tmdb_cache
          WHERE id = $1 AND kind = $2
-           AND fetched_at >= now() - ($3 || ' days')::interval",
+           AND fetched_at >= now() - ($3 || ' seconds')::interval",
     )
     .bind(id)
     .bind(kind)
-    .bind(ttl_days.to_string())
+    .bind(ttl_secs.to_string())
     .fetch_optional(pool)
     .await
     .ok()??;
@@ -239,38 +255,6 @@ async fn cache_get_many(
     found
 }
 
-/// Self-link any external ids found in a hydrated detail payload into
-/// `shirabe.xref`, so a TMDB id resolves to its sibling provider ids. Reads both a
-/// top-level `imdb_id` and an `external_ids` object. Best-effort.
-#[tracing::instrument(skip_all, fields(tmdb.kind, tmdb.id))]
-async fn self_link_external_ids(state: &AppState, tmdb_kind: &str, tmdb_id: i64, payload: &Value) {
-    let Some(pool) = shirabe_pool(state) else {
-        return;
-    };
-    let mut rows: Vec<(Option<String>, String, String)> = Vec::new();
-
-    // The TMDB id itself → tmdb_movie / tmdb_tv source tag (matches xref.rs).
-    let self_source = match tmdb_kind {
-        "movie" => "tmdb_movie",
-        _ => "tmdb_tv",
-    };
-    rows.push((None, self_source.to_string(), tmdb_id.to_string()));
-
-    // imdb_id may sit top-level (movies) and/or under external_ids (tv + movies).
-    let nonempty_imdb = |v: &Value| -> Option<String> {
-        v.get("imdb_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(ToString::to_string)
-    };
-    let imdb =
-        nonempty_imdb(payload).or_else(|| payload.get("external_ids").and_then(nonempty_imdb));
-    if let Some(imdb_id) = imdb {
-        rows.push((None, "imdb".to_string(), imdb_id));
-    }
-
-    if let Err(e) = xref::upsert_xref(pool, &rows).await {
-        tracing::warn!(error = %e, "tmdb external-id self-link failed");
-    }
-}
-
 /// Perform an upstream TMDB v3 GET, returning the parsed JSON body. `path` is the
 /// endpoint path under the configured API base (no leading slash); `extra` are
 /// extra query pairs appended after the held `api_key`.
@@ -280,7 +264,7 @@ async fn upstream_get(
     key: &str,
     path: &str,
     extra: &[(&str, String)],
-) -> Result<Value, String> {
+) -> Result<Value, UpstreamError> {
     let client = crate::http::client_builder()
         .user_agent(concat!("shirabe/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -295,11 +279,28 @@ async fn upstream_get(
         .query(&query)
         .send_traced()
         .await
-        .map_err(|e| format!("upstream request: {}", e.without_url()))?
-        .error_for_status()
-        .map_err(|e| format!("upstream status: {}", e.without_url()))?;
-    let bytes = resp.bytes().await.map_err(|e| format!("upstream body: {}", e.without_url()))?;
-    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("upstream json: {e}"))
+        .map_err(|e| format!("upstream request: {}", e.without_url()))?;
+    read_json(resp).await
+}
+
+fn failure_response(err: UpstreamError) -> Response {
+    match err {
+        UpstreamError::NotFound(body) => body.map_or_else(
+            || {
+                tmdb_error(
+                    StatusCode::NOT_FOUND,
+                    34,
+                    "The resource you requested could not be found.",
+                )
+            },
+            |body| (StatusCode::NOT_FOUND, Json(body)).into_response(),
+        ),
+        UpstreamError::RateLimited { retry_after } => rate_limited(
+            tmdb_error(StatusCode::TOO_MANY_REQUESTS, 25, "TMDB rate limit reached"),
+            retry_after,
+        ),
+        UpstreamError::Other(_) => tmdb_error(StatusCode::BAD_GATEWAY, 11, "TMDB upstream error"),
+    }
 }
 
 /// Read the inbound `query` search term from the accepted query params,
@@ -350,8 +351,9 @@ fn search_cache_id(query: &str) -> i64 {
 const SEARCH_LIMIT: i64 = 20;
 
 /// Render a local [`ScoredHit`] (sourced from `tmdb_id_index`, so its id
-/// is a TMDB numeric id) into a TMDB v3 search result object. `kind` selects the
-/// `name` (tv) vs `title` (movie) display field.
+/// is a TMDB numeric id) into a TMDB v3 search result object. The index holds the
+/// original-language title, so it fills `original_name` (tv) or `original_title`
+/// (movie); the display title comes from a donor.
 fn local_hit_to_result(hit: &ScoredHit, kind: &str) -> Option<Value> {
     let id = hit.tmdb_id()?; // unresolved IMDb-tconst hits have no TMDB id → skipped
     let mut obj = json!({
@@ -359,7 +361,7 @@ fn local_hit_to_result(hit: &ScoredHit, kind: &str) -> Option<Value> {
         "popularity": hit.popularity.unwrap_or(0.0),
         "adult": hit.adult.unwrap_or(false),
     });
-    let name_field = if kind == "movie" { "title" } else { "name" };
+    let name_field = if kind == "movie" { "original_title" } else { "original_name" };
     obj[name_field] = json!(hit.name);
     Some(obj)
 }
@@ -392,6 +394,8 @@ fn local_results_payload(hits: &[ScoredHit], kind: &str) -> Value {
 /// Search-result fields the local index cannot supply (it holds only
 /// id/name/popularity/adult); copied from a live duplicate during merge.
 const LIVE_ENRICH_KEYS: &[&str] = &[
+    "title",
+    "name",
     "release_date",
     "first_air_date",
     "original_title",
@@ -407,7 +411,7 @@ const LIVE_ENRICH_KEYS: &[&str] = &[
 ];
 
 /// Fill any [`LIVE_ENRICH_KEYS`] missing (absent or `null`) from `local` with the
-/// value from the live `donor`. Local-authoritative fields (id, popularity, title)
+/// value from the live `donor`. Local-authoritative fields (id, popularity, original title)
 /// are left untouched.
 fn enrich_from_live(local: &mut Value, donor: &Value) {
     let (Some(dst), Some(src)) = (local.as_object_mut(), donor.as_object()) else {
@@ -424,10 +428,10 @@ fn enrich_from_live(local: &mut Value, donor: &Value) {
 }
 
 /// Search-result fields consumers score on; every served result must carry them.
-fn required_search_fields(kind: &str) -> [&'static str; 3] {
+fn required_search_fields(kind: &str) -> [&'static str; 4] {
     match kind {
-        "movie" => ["original_title", "release_date", "overview"],
-        _ => ["original_name", "first_air_date", "overview"],
+        "movie" => ["title", "original_title", "release_date", "overview"],
+        _ => ["name", "original_name", "first_air_date", "overview"],
     }
 }
 
@@ -442,8 +446,8 @@ fn any_result_missing_fields(payload: &Value, kind: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|r| !has_required_fields(r, kind)))
 }
 
-/// Last-resort fill so the required fields are always present: `original_*`
-/// falls back to the display title (TMDB's own value when untranslated), dates
+/// Last-resort fill so the required fields are always present: the display and the
+/// `original_*` title stand in for each other (TMDB's own value when untranslated), dates
 /// and overview to `""` (the shape TMDB emits for unknowns).
 fn ensure_result_fields(payload: &mut Value, kind: &str) {
     let (orig_key, name_key, date_key) = match kind {
@@ -457,9 +461,12 @@ fn ensure_result_fields(payload: &mut Value, kind: &str) {
         let Some(obj) = r.as_object_mut() else {
             continue;
         };
-        if obj.get(orig_key).is_none_or(Value::is_null) {
-            let fallback = obj.get(name_key).cloned().unwrap_or_else(|| json!(""));
-            obj.insert(orig_key.to_string(), fallback);
+        for (key, other) in [(orig_key, name_key), (name_key, orig_key)] {
+            if obj.get(key).is_none_or(Value::is_null) {
+                let fallback =
+                    obj.get(other).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!(""));
+                obj.insert(key.to_string(), fallback);
+            }
         }
         for key in [date_key, "overview"] {
             if obj.get(key).is_none_or(Value::is_null) {
@@ -640,9 +647,43 @@ fn union_appends(kind: &str, client: &[String]) -> String {
 }
 
 /// Each appended section lands as a top-level key named after its path, so a
-/// cached payload satisfies the request iff every client-requested key exists.
+/// cached payload satisfies the request iff every client-requested key exists,
+/// or upstream is known to ignore that name for this title.
 fn cached_satisfies(payload: &Value, client: &[String]) -> bool {
-    client.iter().all(|k| payload.get(k).is_some())
+    client.iter().all(|k| payload.get(k).is_some() || absent_appends(payload).any(|a| a == k))
+}
+
+/// Requested sections that upstream left out, kept in the cached payload and never served.
+const ABSENT_APPENDS: &str = "_shirabe_absent_appends";
+/// The names come from the client.
+const MAX_ABSENT_APPENDS: usize = 20;
+const MAX_APPEND_NAME: usize = 40;
+
+fn absent_appends(payload: &Value) -> impl Iterator<Item = &str> {
+    payload
+        .get(ABSENT_APPENDS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn note_absent_appends(payload: &mut Value, before: Option<&Value>, client: &[String]) {
+    let known = before.into_iter().flat_map(absent_appends);
+    let absent: std::collections::BTreeSet<&str> = client
+        .iter()
+        .map(String::as_str)
+        .chain(known)
+        .filter(|name| name.len() <= MAX_APPEND_NAME && payload.get(name).is_none())
+        .take(MAX_ABSENT_APPENDS)
+        .collect();
+    if absent.is_empty() {
+        return;
+    }
+    let absent = json!(absent);
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert(ABSENT_APPENDS.to_string(), absent);
+    }
 }
 
 /// Shared detail handler for `tv` / `movie`. The upstream fetch always requests
@@ -657,22 +698,29 @@ async fn detail(state: &Arc<AppState>, kind: &str, id_raw: &str, params: &Value)
     };
     let appends = client_appends(params);
 
-    let cached = cache_get(state, id, kind).await;
-    if let Some(payload) = &cached
-        && cached_satisfies(payload, &appends)
-    {
-        let mut payload = payload.clone();
-        rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
-        return Json(payload).into_response();
-    }
-
-    let serve_degraded = |mut payload: Value| {
+    let serve = |mut payload: Value| {
+        if let Some(fields) = payload.as_object_mut() {
+            fields.remove(ABSENT_APPENDS);
+        }
         rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
         Json(payload).into_response()
     };
 
+    let cached = cache_get(state, id, kind).await;
+    if let Some(payload) = &cached
+        && cached_satisfies(payload, &appends)
+    {
+        return serve(payload.clone());
+    }
+
+    if cached.is_none()
+        && let Some(miss) = miss_get(state, id, kind).await
+    {
+        return miss;
+    }
+
     let Some(key) = state.config.tmdb_api_key.as_deref() else {
-        return cached.map_or_else(not_configured, serve_degraded);
+        return cached.map_or_else(not_configured, serve);
     };
 
     let path = format!("{kind}/{id}");
@@ -685,17 +733,16 @@ async fn detail(state: &Arc<AppState>, kind: &str, id_raw: &str, params: &Value)
     .await
     {
         Ok(mut payload) => {
+            note_absent_appends(&mut payload, cached.as_ref(), &appends);
             cache_put(state, id, kind, &payload).await;
-            self_link_external_ids(state, kind, id, &payload).await;
-            rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
-            Json(payload).into_response()
+            serve(payload)
         }
         Err(e) => {
             tracing::warn!(error = %e, kind, id, "tmdb detail upstream failed");
-            cached.map_or_else(
-                || tmdb_error(StatusCode::BAD_GATEWAY, 11, "TMDB upstream error"),
-                serve_degraded,
-            )
+            match cached {
+                Some(payload) => serve(payload),
+                None => failed(state, id, kind, e).await,
+            }
         }
     }
 }
@@ -753,6 +800,9 @@ async fn tv_season(
         rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut cached);
         return Json(cached).into_response();
     }
+    if let Some(miss) = miss_get(&state, cache_id, cache_kind).await {
+        return miss;
+    }
 
     let Some(key) = state.config.tmdb_api_key.as_deref() else {
         return not_configured();
@@ -767,7 +817,7 @@ async fn tv_season(
         }
         Err(e) => {
             tracing::warn!(error = %e, tv_id, season, "tmdb season upstream failed");
-            tmdb_error(StatusCode::BAD_GATEWAY, 11, "TMDB upstream error")
+            failed(&state, cache_id, cache_kind, e).await
         }
     }
 }
@@ -798,6 +848,7 @@ mod tests {
             upstream_get(&server.uri(), "server-key", "movie/603", &[("language", "en".into())])
                 .await
                 .expect_err("500 is an error");
+        let err = err.to_string();
         assert!(err.starts_with("upstream status: HTTP status server error (500"), "{err}");
         assert!(!err.contains("server-key"), "{err}");
 
@@ -846,7 +897,7 @@ mod tests {
     }
 
     /// A local hit with a numeric (tmdb) id renders to a native v3 result; the
-    /// movie shape uses `title`, the tv shape uses `name`. IMDb-tconst ids (no
+    /// movie shape uses `original_title`, the tv shape `original_name`. IMDb-tconst ids (no
     /// TMDB id) are skipped.
     #[test]
     fn local_hit_renders_native_shape() {
@@ -859,10 +910,11 @@ mod tests {
         };
         let movie = local_hit_to_result(&hit, "movie").unwrap();
         assert_eq!(movie["id"], 603);
-        assert_eq!(movie["title"], "The Matrix");
+        assert_eq!(movie["original_title"], "The Matrix");
+        assert!(movie.get("title").is_none(), "the index does not know the display title");
         assert_eq!(movie["popularity"], 52.4);
         let tv = local_hit_to_result(&hit, "tv").unwrap();
-        assert_eq!(tv["name"], "The Matrix");
+        assert_eq!(tv["original_name"], "The Matrix");
 
         let tconst = ScoredHit {
             id: "tt0133093".into(),
@@ -1141,5 +1193,50 @@ mod tests {
         assert_eq!(original["poster_path"], "/a.jpg");
         rewrite_image_urls(Some(""), &mut original);
         assert_eq!(original["poster_path"], "/a.jpg");
+    }
+
+    /// The index name is the original title: the display title comes from the live
+    /// duplicate, and without a donor the original stands in for it.
+    #[test]
+    fn the_display_title_comes_from_the_donor_not_from_the_index() {
+        let hit = ScoredHit {
+            id: "129".into(),
+            name: "千と千尋の神隠し".into(),
+            score: 95,
+            popularity: Some(90.0),
+            adult: Some(false),
+        };
+        let mut payload = local_results_payload(&[hit], "movie");
+        assert!(any_result_missing_fields(&payload, "movie"));
+
+        let live = json!({ "results": [{
+            "id": 129, "title": "Spirited Away", "original_title": "千と千尋の神隠し",
+            "release_date": "2001-07-20", "overview": "x"
+        }] });
+        let mut results = payload["results"].as_array().unwrap().clone();
+        merge_live_results(&mut results, &live);
+        assert_eq!(results[0]["title"], "Spirited Away");
+        assert_eq!(results[0]["original_title"], "千と千尋の神隠し");
+        assert!(has_required_fields(&results[0], "movie"));
+
+        ensure_result_fields(&mut payload, "movie");
+        assert_eq!(payload["results"][0]["title"], "千と千尋の神隠し");
+    }
+
+    #[test]
+    fn a_section_upstream_ignores_is_remembered_within_bounds() {
+        let asked: Vec<String> = ["images", "bogus"].map(String::from).to_vec();
+        let mut payload = json!({ "id": 1, "images": {} });
+        note_absent_appends(&mut payload, None, &asked);
+        assert_eq!(payload[ABSENT_APPENDS], json!(["bogus"]));
+        assert!(cached_satisfies(&payload, &asked));
+        assert!(!cached_satisfies(&payload, &["credits".to_string()]));
+
+        let mut many: Vec<String> = (0..50).map(|n| format!("name{n}")).collect();
+        many.push("x".repeat(41));
+        let mut next = json!({ "id": 1 });
+        note_absent_appends(&mut next, Some(&payload), &many);
+        assert_eq!(next[ABSENT_APPENDS].as_array().unwrap().len(), MAX_ABSENT_APPENDS);
+        assert!(!absent_appends(&next).any(|name| name.len() > MAX_APPEND_NAME));
     }
 }

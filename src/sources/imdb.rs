@@ -481,13 +481,12 @@ impl Source for ImdbSource {
         }
 
         let total: u64 = counts.values().filter_map(serde_json::Value::as_u64).sum();
-        RefreshReport::ok(format!("ingested {total} imdb rows across 7 datasets")).with_detail(
-            json!({
+        RefreshReport::ok(format!("ingested {total} imdb rows across {} datasets", counts.len()))
+            .with_detail(json!({
                 "license": "IMDb Non-Commercial Datasets — personal/non-commercial use only",
                 "source": DATASETS_BASE,
                 "rows": counts,
-            }),
-        )
+            }))
     }
 
     async fn health(&self) -> SourceHealth {
