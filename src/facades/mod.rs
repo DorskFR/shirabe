@@ -8,6 +8,8 @@
 //! - `/v4/*`   — TheTVDB v4 facade (implemented; see [`tvdb`]).
 //! - `/3/*`    — TMDB v3 facade (implemented; see [`tmdb`]).
 //! - `/v3/*`   — fanart.tv v3 facade (implemented; see [`fanart`]).
+//! - `/lrclib/api/*` — LRCLIB lyrics (see [`lrclib`]); only under this prefix, because
+//!   `/api` names no provider.
 //! - `/release`, `/release-group`, `/_ia/*` — Cover Art Archive proxy (see
 //!   [`coverart`]), the native fold-in of the standalone `caache` image cache.
 //!
@@ -31,6 +33,7 @@
 
 pub mod coverart;
 pub mod fanart;
+pub mod lrclib;
 pub mod tmdb;
 pub mod tvdb;
 mod upstream;

@@ -16,6 +16,7 @@ provider's version-native prefix, on **one host** (e.g. in-cluster
 | `/v4`    | TheTVDB           | api4.thetvdb.com **v4**       | cache-first facade (`tvdb_cache`, live fallback) |
 | `/3`     | TMDB              | api.themoviedb.org **v3**     | cache-first facade (`tmdb_cache` + local index, live fallback) |
 | `/v3`    | fanart.tv         | webservice.fanart.tv **v3**   | cache-first facade (`fanart_cache`, live fallback) |
+| `/lrclib/api` | LRCLIB          | lrclib.net `/api` (`get`, `get/{id}`, `search`, `v2/search`) | permanent cache in the `shirabe` DB, live fallback; searches and misses are asked again after 7 days |
 | `/release`, `/release-group`, `/_ia` | Cover Art Archive | coverartarchive.org + archive.org bytes | redirect proxy + on-disk byte cache |
 
 Because each facade emits the *native* upstream JSON, a consumer adopts Shirabe
@@ -27,6 +28,7 @@ tvdb.base_url        = http://shirabe:8800/v4
 tmdb.base_url        = http://shirabe:8800/3
 fanart.base_url      = http://shirabe:8800/v3
 coverart.base_url    = http://shirabe:8800
+lrclib.base_url      = http://shirabe:8800/lrclib
 ```
 
 For the keyed providers (TVDB/TMDB/fanart.tv) the inbound client key may be

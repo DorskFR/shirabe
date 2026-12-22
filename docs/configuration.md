@@ -87,6 +87,6 @@ count. Request query strings and API keys are never recorded.
 ## Test-only variables
 
 Hidden from `--help`; never set them in a real deployment. `TMDB_API_BASE`,
-`TVDB_API_BASE` and `FANART_API_BASE` point a facade at a mock upstream, and
+`TVDB_API_BASE`, `FANART_API_BASE` and `LRCLIB_API_BASE` point a facade at a mock upstream, and
 `SHIRABE_COVERART_INSECURE_IA` opens `/_ia` to private and loopback hosts over
 plain HTTP so a local mock is reachable.
