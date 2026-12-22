@@ -381,6 +381,90 @@ async fn tmdb_detail_second_call_is_served_from_cache() {
     pool.close().await;
 }
 
+/// Upstream fails twice, then recovers: both failed rounds must serve `degraded`
+/// and reach upstream, and only the recovered answer may be cached.
+async fn assert_degraded_search_is_not_cached(db: &str, degraded: serde_json::Value) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(2)
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "id": 603, "title": "The Matrix", "original_title": "The Matrix",
+                "release_date": "1999-03-30", "overview": "hacker", "popularity": 52.4
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let st = state(&[
+        "--tmdb-api-key",
+        "test-key",
+        "--tmdb-api-base",
+        &server.uri(),
+        "--tmdb-database-url",
+        db,
+    ]);
+    let pool = shirabe::db::connect(db, 1).await.unwrap();
+    let cached_rows =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tmdb_cache").fetch_one(&pool);
+
+    for round in 1..=2 {
+        let (status, body) = get(&st, "/3/search/movie?query=matrix").await;
+        assert_eq!(status, StatusCode::OK, "round {round}");
+        assert_eq!(body["results"], degraded, "round {round}");
+        let upstream_calls = server.received_requests().await.unwrap().len();
+        assert_eq!(upstream_calls, round, "round {round} must reach upstream");
+        assert_eq!(cached_rows().await.unwrap(), 0, "round {round}");
+    }
+    for round in 3..=4 {
+        let (status, body) = get(&st, "/3/search/movie?query=matrix").await;
+        assert_eq!(status, StatusCode::OK, "round {round}");
+        assert_eq!(body["results"][0]["release_date"], "1999-03-30", "round {round}");
+        assert_eq!(cached_rows().await.unwrap(), 1, "round {round}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn tmdb_search_thin_local_result_is_not_cached_when_upstream_fails() {
+    let db = provider_db("tmdb").await;
+    let pool = shirabe::db::connect(&db, 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tmdb_id_index (id, kind, name, popularity, adult)
+         VALUES (603, 'movie', 'The Matrix', 50, false)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let stub = json!([{
+        "id": 603, "title": "The Matrix", "original_title": "The Matrix",
+        "release_date": "", "overview": "", "popularity": 50.0, "adult": false
+    }]);
+    assert_degraded_search_is_not_cached(&db, stub).await;
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn tmdb_search_empty_result_is_not_cached_when_index_and_upstream_fail() {
+    let db = provider_db("tmdb").await;
+    let pool = shirabe::db::connect(&db, 1).await.unwrap();
+    sqlx::query("DROP TABLE tmdb_id_index").execute(&pool).await.unwrap();
+    pool.close().await;
+
+    assert_degraded_search_is_not_cached(&db, json!([])).await;
+}
+
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
 async fn tvdb_series_second_call_is_served_from_cache() {
