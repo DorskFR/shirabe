@@ -380,3 +380,40 @@ async fn timed_out_searches_are_not_served_from_cache_afterwards() {
     assert_eq!(recordings["count"], 1, "a timed-out credit lookup is not cached either");
     assert_eq!(st.search_cache.len(), 2, "complete answers are still cached");
 }
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_page_past_the_end_is_empty_and_keeps_the_total() {
+    let db = mb_fixture_db().await;
+    let st = state_with_db(&db, &[]);
+    let arid = format!("/ws/2/release?query=arid:{ARTIST_MBID}");
+    for (path, list, total) in [
+        ("/ws/2/artist?query=seaside%20radio", "artists", 1),
+        ("/ws/2/release?query=harbour%20lights", "releases", 2),
+        (
+            "/ws/2/release?query=release:(harbour%20lights)%20AND%20artist:(seaside%20radio)",
+            "releases",
+            2,
+        ),
+        (arid.as_str(), "releases", 2),
+        ("/ws/2/recording?query=lighthouse%20keeper", "recordings", 1),
+        (
+            "/ws/2/recording?query=recording:(lighthouse%20keeper)%20AND%20artist:(seaside%20radio)",
+            "recordings",
+            1,
+        ),
+    ] {
+        for offset in [total, total + 100] {
+            let (status, body) = get(&st, &format!("{path}&offset={offset}")).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body["count"], total, "{path} at {offset}");
+            assert_eq!(body[list], serde_json::json!([]), "{path} at {offset}");
+        }
+    }
+
+    let fuzzy = "/ws/2/release?query=release:(harbor%20lite)%20AND%20artist:(seaside%20radio)";
+    let (_, first) = get(&st, &format!("{fuzzy}&limit=1")).await;
+    let (_, second) = get(&st, &format!("{fuzzy}&limit=1&offset=1")).await;
+    assert_eq!(second["count"], 2, "a search that began in fuzzy pages on in fuzzy");
+    assert_ne!(first["releases"][0]["id"], second["releases"][0]["id"]);
+}

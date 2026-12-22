@@ -25,7 +25,7 @@ fn to_score(similarity: f32) -> i32 {
     (f64::from(similarity) * 100.0).round().clamp(0.0, 100.0) as i32
 }
 
-/// `COUNT(*) OVER ()` total; 0 on an empty page (past-the-end offsets).
+/// `COUNT(*) OVER ()` total; 0 on an empty page, see [`total_past_the_end`].
 fn total_from(rows: &[PgRow]) -> i64 {
     rows.first().and_then(|r| r.try_get("total").ok()).unwrap_or(0)
 }
@@ -73,6 +73,20 @@ async fn fetch_bounded(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The total of a search whose page at `offset` came back empty, when that page is past the end:
+/// `first` is the same search at offset 0, limit 1. `None` when the search matches nothing.
+async fn total_past_the_end(
+    first: sqlx::query::Query<'_, Postgres, PgArguments>,
+    offset: i64,
+    conn: &mut PgConnection,
+) -> Result<Option<i64>, sqlx::Error> {
+    if offset == 0 {
+        return Ok(None);
+    }
+    let found = fetch_bounded(first, conn).await?;
+    Ok(Some(total_from(&found.rows)).filter(|total| *total > 0))
 }
 
 fn is_statement_timeout(e: &sqlx::Error) -> bool {
@@ -467,13 +481,16 @@ pub async fn search_artists(
     let mut conn = pool.acquire().await?;
     configure_search_session(&mut conn, threshold, knobs).await?;
     let mut timed_out = false;
-    let mut rows = sqlx::query(queries::SEARCH_ARTISTS)
-        .bind(name)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&mut *conn)
-        .await?;
-    if rows.is_empty() {
+    let page = |limit: i64, offset: i64| {
+        sqlx::query(queries::SEARCH_ARTISTS).bind(name).bind(limit).bind(offset)
+    };
+    let mut rows = page(limit, offset).fetch_all(&mut *conn).await?;
+    let past_end = if rows.is_empty() {
+        total_past_the_end(page(1, 0), offset, &mut conn).await?
+    } else {
+        None
+    };
+    if rows.is_empty() && past_end.is_none() {
         BoundedRows { rows, timed_out } = fetch_fuzzy(
             sqlx::query(queries::SEARCH_ARTISTS_FUZZY).bind(name).bind(limit).bind(offset),
             &mut conn,
@@ -482,7 +499,7 @@ pub async fn search_artists(
         .await?;
     }
     drop(conn);
-    let total = total_from(&rows);
+    let total = past_end.unwrap_or_else(|| total_from(&rows));
 
     // SHIB-17: batch all artists' aliases in one query instead of one per row.
     let ids: Vec<i32> = rows.iter().filter_map(|r| r.try_get::<i32, _>("id").ok()).collect();
@@ -679,10 +696,11 @@ pub async fn search_releases(
     let mut conn = pool.acquire().await?;
     configure_search_session(&mut conn, threshold, knobs).await?;
     let year_i32 = filters.year.and_then(|y| y.parse::<i32>().ok());
+    let mut past_end = None;
     let BoundedRows { rows, timed_out } = if let Some(artist) = scoping_artist(filters.artist) {
         let (credits, credits_timed_out) =
             resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
-        let scoped = |sql| {
+        let scoped = |sql, limit: i64, offset: i64| {
             sqlx::query(sql)
                 .bind(title)
                 .bind(artist)
@@ -696,49 +714,44 @@ pub async fn search_releases(
         let mut found = BoundedRows { rows: Vec::new(), timed_out: credits_timed_out };
         if !credits.is_empty() {
             found.replace_with(
-                fetch_bounded(scoped(queries::SEARCH_RELEASES_BY_ARTIST), &mut conn).await?,
+                fetch_bounded(scoped(queries::SEARCH_RELEASES_BY_ARTIST, limit, offset), &mut conn)
+                    .await?,
             );
             if found.rows.is_empty() {
-                found.replace_with(
-                    fetch_fuzzy(scoped(queries::SEARCH_RELEASES_BY_ARTIST_FUZZY), &mut conn, knobs)
-                        .await?,
-                );
+                let first = scoped(queries::SEARCH_RELEASES_BY_ARTIST, 1, 0);
+                past_end = total_past_the_end(first, offset, &mut conn).await?;
+            }
+            if found.rows.is_empty() && past_end.is_none() {
+                let fuzzy = scoped(queries::SEARCH_RELEASES_BY_ARTIST_FUZZY, limit, offset);
+                found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
             }
         }
         found
     } else {
-        let mut found = fetch_bounded(
-            sqlx::query(queries::SEARCH_RELEASES)
+        let page = |sql, limit: i64, offset: i64| {
+            sqlx::query(sql)
                 .bind(title)
                 .bind(filters.artist)
                 .bind(year_i32)
                 .bind(limit)
                 .bind(filters.primary_type)
                 .bind(filters.status)
-                .bind(offset),
-            &mut conn,
-        )
-        .await?;
+                .bind(offset)
+        };
+        let mut found =
+            fetch_bounded(page(queries::SEARCH_RELEASES, limit, offset), &mut conn).await?;
         if found.rows.is_empty() {
-            let fuzzy = fetch_fuzzy(
-                sqlx::query(queries::SEARCH_RELEASES_FUZZY)
-                    .bind(title)
-                    .bind(filters.artist)
-                    .bind(year_i32)
-                    .bind(limit)
-                    .bind(filters.primary_type)
-                    .bind(filters.status)
-                    .bind(offset),
-                &mut conn,
-                knobs,
-            )
-            .await?;
-            found.replace_with(fuzzy);
+            let first = page(queries::SEARCH_RELEASES, 1, 0);
+            past_end = total_past_the_end(first, offset, &mut conn).await?;
+        }
+        if found.rows.is_empty() && past_end.is_none() {
+            let fuzzy = page(queries::SEARCH_RELEASES_FUZZY, limit, offset);
+            found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
         }
         found
     };
     drop(conn);
-    let count = total_from(&rows);
+    let count = past_end.unwrap_or_else(|| total_from(&rows));
     let items = hydrate_release_search_rows(pool, rows).await?;
     Ok(SearchPage { count, items, timed_out })
 }
@@ -753,15 +766,20 @@ pub async fn browse_releases_by_artist(
     limit: i64,
     offset: i64,
 ) -> Result<(i64, Vec<Release>), sqlx::Error> {
-    let rows = sqlx::query(queries::BROWSE_RELEASES_BY_ARTIST)
-        .bind(artist_gid)
-        .bind(primary_type)
-        .bind(status)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?;
-    let total = total_from(&rows);
+    let page = |limit: i64, offset: i64| {
+        sqlx::query(queries::BROWSE_RELEASES_BY_ARTIST)
+            .bind(artist_gid)
+            .bind(primary_type)
+            .bind(status)
+            .bind(limit)
+            .bind(offset)
+    };
+    let rows = page(limit, offset).fetch_all(pool).await?;
+    let total = if rows.is_empty() && offset > 0 {
+        total_from(&page(1, 0).fetch_all(pool).await?)
+    } else {
+        total_from(&rows)
+    };
     Ok((total, hydrate_release_search_rows(pool, rows).await?))
 }
 
@@ -1155,45 +1173,48 @@ pub async fn search_recordings(
     configure_search_session(&mut conn, threshold, knobs).await?;
     // Title-only recording searches get no trigram fallback: a `%` scan of the
     // recording table can run for minutes past its statement_timeout.
-    let BoundedRows { rows, timed_out } = match scoping_artist(artist) {
-        Some(artist) => {
-            let (credits, credits_timed_out) =
-                resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
-            let scoped = |sql| {
-                sqlx::query(sql).bind(title).bind(artist).bind(limit).bind(offset).bind(&credits)
-            };
-            let mut found = BoundedRows { rows: Vec::new(), timed_out: credits_timed_out };
-            if !credits.is_empty() {
-                found.replace_with(
-                    fetch_bounded(scoped(queries::SEARCH_RECORDINGS_BY_ARTIST), &mut conn).await?,
-                );
-                if found.rows.is_empty() {
-                    found.replace_with(
-                        fetch_fuzzy(
-                            scoped(queries::SEARCH_RECORDINGS_BY_ARTIST_FUZZY),
-                            &mut conn,
-                            knobs,
-                        )
-                        .await?,
-                    );
-                }
+    let mut past_end = None;
+    let BoundedRows { rows, timed_out } = if let Some(artist) = scoping_artist(artist) {
+        let (credits, credits_timed_out) =
+            resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
+        let scoped = |sql, limit: i64, offset: i64| {
+            sqlx::query(sql).bind(title).bind(artist).bind(limit).bind(offset).bind(&credits)
+        };
+        let mut found = BoundedRows { rows: Vec::new(), timed_out: credits_timed_out };
+        if !credits.is_empty() {
+            found.replace_with(
+                fetch_bounded(
+                    scoped(queries::SEARCH_RECORDINGS_BY_ARTIST, limit, offset),
+                    &mut conn,
+                )
+                .await?,
+            );
+            if found.rows.is_empty() {
+                let first = scoped(queries::SEARCH_RECORDINGS_BY_ARTIST, 1, 0);
+                past_end = total_past_the_end(first, offset, &mut conn).await?;
             }
-            found
+            if found.rows.is_empty() && past_end.is_none() {
+                let fuzzy = scoped(queries::SEARCH_RECORDINGS_BY_ARTIST_FUZZY, limit, offset);
+                found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
+            }
         }
-        None => {
-            fetch_bounded(
-                sqlx::query(queries::SEARCH_RECORDINGS)
-                    .bind(title)
-                    .bind(artist)
-                    .bind(limit)
-                    .bind(offset),
-                &mut conn,
-            )
-            .await?
+        found
+    } else {
+        let page = |limit: i64, offset: i64| {
+            sqlx::query(queries::SEARCH_RECORDINGS)
+                .bind(title)
+                .bind(artist)
+                .bind(limit)
+                .bind(offset)
+        };
+        let found = fetch_bounded(page(limit, offset), &mut conn).await?;
+        if found.rows.is_empty() {
+            past_end = total_past_the_end(page(1, 0), offset, &mut conn).await?;
         }
+        found
     };
     drop(conn);
-    let total = total_from(&rows);
+    let total = past_end.unwrap_or_else(|| total_from(&rows));
 
     // SHIB-17: batch the artist-credits (with aliases) for every recording in one
     // query, and batch-hydrate the nested recording→releases fan-out (media +
