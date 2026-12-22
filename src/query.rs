@@ -71,13 +71,19 @@ pub fn parse(input: &str) -> ParsedQuery {
     out
 }
 
-/// Does the string contain a recognised `field:` marker?
+/// Does the string contain a recognised `field:` marker, in any letter case?
 fn has_known_field(s: &str) -> bool {
-    KNOWN_FIELDS.iter().any(|f| {
-        s.match_indices(&format!("{f}:")).any(|(idx, _)| {
+    let bytes = s.as_bytes();
+    s.match_indices(':').any(|(colon, _)| {
+        let head = &bytes[..colon];
+        KNOWN_FIELDS.iter().any(|field| {
+            let Some(start) = head.len().checked_sub(field.len()) else {
+                return false;
+            };
             // Must be at start or preceded by whitespace / `(` so we don't match
             // mid-word (e.g. a release titled "release:foo").
-            idx == 0 || matches!(s.as_bytes().get(idx - 1), Some(b' ' | b'(' | b'\t'))
+            head[start..].eq_ignore_ascii_case(field.as_bytes())
+                && (start == 0 || matches!(bytes[start - 1], b' ' | b'(' | b'\t'))
         })
     })
 }
@@ -394,5 +400,14 @@ mod tests {
         // should remain a bare query.
         let q = parse("the artist formerly known");
         assert_eq!(q.bare.as_deref(), Some("the artist formerly known"));
+    }
+
+    #[test]
+    fn field_names_are_recognised_in_any_letter_case() {
+        let lower = parse("release:(Café Bleu) AND artist:(Ünïcode)");
+        assert_eq!(parse("Release:(Café Bleu) AND ARTIST:(Ünïcode)"), lower);
+        assert_eq!(lower.release.as_deref(), Some("Café Bleu"));
+        assert_eq!(parse("é Artist:x").artist.as_deref(), Some("x"));
+        assert!(parse("Çartist:x").bare.is_some());
     }
 }

@@ -42,7 +42,7 @@ pub struct Config {
     pub database_url: String,
 
     /// Postgres connection string for the writable `shirabe` coordination database
-    /// (source registry, xref, image_cache, TMDB/TVDB caches). Optional so the API
+    /// (source registry, image_cache, TMDB/TVDB caches). Optional so the API
     /// pod still boots when unset; `shirabe sync <source>` errors if a source needs
     /// it and it is missing.
     #[arg(long, env = "SHIRABE_DATABASE_URL")]

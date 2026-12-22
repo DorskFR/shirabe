@@ -12,7 +12,7 @@ if it is unset.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | required | Postgres DSN for the MusicBrainz mirror (use a read-only role) |
-| `SHIRABE_DATABASE_URL` | unset | Writable `shirabe` coordination DB (source registry, xref, image_cache) |
+| `SHIRABE_DATABASE_URL` | unset | Writable `shirabe` coordination DB (source registry, image_cache) |
 | `IMDB_DATABASE_URL` | unset | Writable `imdb` bulk-mirror DB (IMDb TSV tables) |
 | `TMDB_DATABASE_URL` | unset | Writable `tmdb` cache/index DB (`tmdb_cache` + `tmdb_id_index`) |
 | `TVDB_DATABASE_URL` | unset | Writable `tvdb` cache DB (`tvdb_cache`) |

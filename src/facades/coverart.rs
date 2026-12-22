@@ -232,13 +232,13 @@ async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
     if let Some((status, ct, body)) = cache_get(ca, key, MANIFEST_TTL_SECS, MANIFEST_TTL_SECS).await
     {
         span.record("cache.hit", true);
-        return cached_response(status, ct.as_deref(), body);
+        return cached_layer_response(status, ct.as_deref(), body);
     }
     let _lease = ca.locks.acquire(key).await;
     if let Some((status, ct, body)) = cache_get(ca, key, MANIFEST_TTL_SECS, MANIFEST_TTL_SECS).await
     {
         span.record("cache.hit", true);
-        return cached_response(status, ct.as_deref(), body);
+        return cached_layer_response(status, ct.as_deref(), body);
     }
     span.record("cache.hit", false);
     let url = format!("{}{}", ca.upstream_base, key);
@@ -254,6 +254,10 @@ async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
     if status.is_redirection()
         && let Some(location) = resp_location(&resp)
     {
+        if let Ok(local) = ia_location(resp.url(), location, ca.insecure_ia) {
+            let marker = Some(REDIRECT_MARKER);
+            cache_put(ca, key, status.as_u16(), marker, local.as_bytes()).await;
+        }
         return bounce_through_ia(ca, status, resp.url(), location);
     }
     let ct = resp_content_type(&resp);
@@ -265,6 +269,18 @@ async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
         cache_put(ca, key, status.as_u16(), ct.as_deref(), &body).await;
     }
     body_response(status, ct.as_deref(), body, "MISS")
+}
+
+/// Content type of a cached redirect, whose body is the rewritten `/_ia/` location.
+const REDIRECT_MARKER: &str = "application/x-shirabe-redirect";
+
+fn cached_layer_response(status: StatusCode, ct: Option<&str>, body: Vec<u8>) -> Response {
+    if status.is_redirection() && ct == Some(REDIRECT_MARKER) {
+        let mut resp = redirect_response(status, &String::from_utf8_lossy(&body));
+        resp.headers_mut().insert(CACHE_STATUS, HeaderValue::from_static("HIT"));
+        return resp;
+    }
+    cached_response(status, ct, body)
 }
 
 #[tracing::instrument(skip_all, fields(server.address = tracing::field::Empty, cache.hit = tracing::field::Empty))]
