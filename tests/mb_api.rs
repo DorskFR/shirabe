@@ -343,10 +343,40 @@ async fn search_session_uses_the_configured_statement_timeout() {
 
     // "seasid" misses the FTS primary, so the fuzzy fallback runs and must
     // restore the configured cap rather than a built-in default.
-    let (count, _) = repo::search_artists(&pool, "seasid", 5, 0, 0.3, knobs).await.unwrap();
-    assert_eq!(count, 1, "fuzzy fallback path ran");
+    let page = repo::search_artists(&pool, "seasid", 5, 0, 0.3, knobs).await.unwrap();
+    assert_eq!(page.count, 1, "fuzzy fallback path ran");
 
     let timeout: String =
         sqlx::query_scalar("SHOW statement_timeout").fetch_one(&pool).await.unwrap();
     assert_eq!(timeout, "4321ms");
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn timed_out_searches_are_not_served_from_cache_afterwards() {
+    let db = mb_fixture_db().await;
+    let st = state_with_db(&db, &["--statement-timeout-ms", "1000"]);
+    let locker = shirabe::db::connect(&db, 1).await.unwrap();
+    let release = "/ws/2/release?query=harbour%20lights";
+    let recording =
+        "/ws/2/recording?query=recording:(lighthouse%20keeper)%20AND%20artist:(seaside%20radio)";
+
+    // A lock wait counts towards statement_timeout, like a slow mirror would.
+    // `artist_credit` makes the recording search lose the artist's credit ids.
+    let mut lock = locker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE musicbrainz.release, musicbrainz.artist_credit")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let ((release_status, releases), (recording_status, recordings)) =
+        tokio::join!(get(&st, release), get(&st, recording));
+    assert_eq!((release_status, recording_status), (StatusCode::OK, StatusCode::OK));
+    assert_eq!((&releases["count"], &recordings["count"]), (&0.into(), &0.into()));
+    lock.rollback().await.unwrap();
+
+    let (_, releases) = get(&st, release).await;
+    assert_eq!(releases["count"], 2, "the retry searches the recovered database");
+    let (_, recordings) = get(&st, recording).await;
+    assert_eq!(recordings["count"], 1, "a timed-out credit lookup is not cached either");
+    assert_eq!(st.search_cache.len(), 2, "complete answers are still cached");
 }

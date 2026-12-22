@@ -19,8 +19,9 @@ use crate::models::{
     ArtistSearchResponse, RecordingSearchResponse, ReleaseGroupBrowseResponse,
     ReleaseSearchResponse,
 };
+use crate::repo::SearchPage;
 use crate::search::SessionKnobs;
-use crate::search_cache::SearchKey;
+use crate::search_cache::{Computed, SearchKey};
 use crate::{AppState, query, repo};
 
 /// Common query string for the search endpoints.
@@ -60,7 +61,9 @@ fn json_response(body: Bytes) -> Response {
 }
 
 /// Run a search through the response cache: serve a fresh hit, otherwise
-/// execute `search` once for every concurrent identical request.
+/// execute `search` once for every concurrent identical request. `search`
+/// returns the response and whether it timed out; a timed-out one is served
+/// but not stored, so a retry reaches the database again.
 async fn cached_search<F, Fut, T>(
     state: &AppState,
     key: SearchKey,
@@ -68,12 +71,15 @@ async fn cached_search<F, Fut, T>(
 ) -> ApiResult<Response>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = ApiResult<T>>,
+    Fut: Future<Output = ApiResult<(T, bool)>>,
     T: Serialize,
 {
     let body = state
         .search_cache
-        .get_or_compute(key, || async { search().await.map(|v| json_bytes(&v)) })
+        .get_or_compute(key, || async {
+            let (response, timed_out) = search().await?;
+            Ok::<_, ApiError>(Computed { body: json_bytes(&response), cacheable: !timed_out })
+        })
         .await?;
     Ok(json_response(body))
 }
@@ -117,7 +123,7 @@ pub async fn search_artist(
             record_paging(&span, &raw, limit, offset);
             let key = SearchKey::new("artist", &raw, limit, offset, params.fmt.as_deref());
             cached_search(&state, key, || async {
-                let (count, artists) = repo::search_artists(
+                let SearchPage { count, items: artists, timed_out } = repo::search_artists(
                     state.pool(),
                     &name,
                     limit,
@@ -127,7 +133,7 @@ pub async fn search_artist(
                 )
                 .await?;
                 span.record("result.count", count);
-                Ok(ArtistSearchResponse { count, offset, artists })
+                Ok((ArtistSearchResponse { count, offset, artists }, timed_out))
             })
             .await
         }
@@ -176,7 +182,7 @@ pub async fn search_release(
                     )
                     .await?;
                     span.record("result.count", count);
-                    Ok(ReleaseSearchResponse { count, offset, releases })
+                    Ok((ReleaseSearchResponse { count, offset, releases }, false))
                 })
                 .await;
             }
@@ -186,7 +192,7 @@ pub async fn search_release(
                 .or_else(|| parsed.bare.clone())
                 .ok_or_else(|| ApiError::BadRequest("missing release title".into()))?;
             cached_search(&state, key, || async {
-                let (count, releases) = repo::search_releases(
+                let SearchPage { count, items: releases, timed_out } = repo::search_releases(
                     state.pool(),
                     &title,
                     repo::ReleaseFilters {
@@ -202,7 +208,7 @@ pub async fn search_release(
                 )
                 .await?;
                 span.record("result.count", count);
-                Ok(ReleaseSearchResponse { count, offset, releases })
+                Ok((ReleaseSearchResponse { count, offset, releases }, timed_out))
             })
             .await
         }
@@ -242,7 +248,7 @@ pub async fn search_recording(
             record_paging(&span, &raw, limit, offset);
             let key = SearchKey::new("recording", &raw, limit, offset, params.fmt.as_deref());
             cached_search(&state, key, || async {
-                let (count, recordings) = repo::search_recordings(
+                let SearchPage { count, items: recordings, timed_out } = repo::search_recordings(
                     state.pool(),
                     &title,
                     parsed.artist.as_deref(),
@@ -253,7 +259,7 @@ pub async fn search_recording(
                 )
                 .await?;
                 span.record("result.count", count);
-                Ok(RecordingSearchResponse { count, offset, recordings })
+                Ok((RecordingSearchResponse { count, offset, recordings }, timed_out))
             })
             .await
         }

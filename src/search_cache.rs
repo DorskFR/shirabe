@@ -6,7 +6,8 @@
 //! N times at once against the mirror. Every search is keyed by its normalised
 //! inputs; a hit serves the serialised JSON bytes, a miss runs the DB search
 //! once while identical concurrent callers wait for that result. Only
-//! successful responses are stored; errors propagate and are never cached.
+//! successful, complete responses are stored: errors propagate, and a response
+//! marked not cacheable reaches only the callers already waiting for it.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -48,6 +49,13 @@ impl SearchKey {
 
 /// One in-flight search: the leader parks its result here for the waiters.
 type Slot = tokio::sync::Mutex<Option<Bytes>>;
+
+/// Outcome of one search run.
+#[derive(Debug)]
+pub struct Computed {
+    pub body: Bytes,
+    pub cacheable: bool,
+}
 
 struct Entry {
     body: Bytes,
@@ -158,7 +166,7 @@ impl SearchCache {
     pub async fn get_or_compute<F, Fut, E>(&self, key: SearchKey, compute: F) -> Result<Bytes, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Bytes, E>>,
+        Fut: Future<Output = Result<Computed, E>>,
     {
         let span = tracing::Span::current();
         if let Some(hit) = self.get(&key) {
@@ -180,19 +188,32 @@ impl SearchCache {
         }
         span.record("cache.hit", false);
         let result = compute().await;
-        if let Ok(body) = &result {
-            *guard = Some(body.clone());
-            self.insert(key.clone(), body.clone());
+        if let Ok(computed) = &result {
+            *guard = Some(computed.body.clone());
+            if computed.cacheable {
+                self.insert(key.clone(), computed.body.clone());
+            }
+            self.retire_inflight(&key, &slot);
         }
         drop(guard);
         self.release_inflight(&key, &slot);
-        result
+        result.map(|computed| computed.body)
+    }
+
+    /// Detach a filled slot: its waiters still read it, later callers must not.
+    fn retire_inflight(&self, key: &SearchKey, slot: &Arc<Slot>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.inflight.get(key).is_some_and(|current| Arc::ptr_eq(current, slot)) {
+            inner.inflight.remove(key);
+        }
     }
 
     fn release_inflight(&self, key: &SearchKey, slot: &Arc<Slot>) {
         let mut inner = self.inner.lock().unwrap();
         // The map's own clone plus ours: nobody else is waiting on this key.
-        if Arc::strong_count(slot) <= 2 {
+        if Arc::strong_count(slot) <= 2
+            && inner.inflight.get(key).is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
             inner.inflight.remove(key);
         }
     }
@@ -206,6 +227,10 @@ mod tests {
 
     fn key(q: &str) -> SearchKey {
         SearchKey::new("release", q, 25, 0, None)
+    }
+
+    fn complete(body: &'static [u8]) -> Computed {
+        Computed { body: Bytes::from_static(body), cacheable: true }
     }
 
     #[test]
@@ -292,7 +317,7 @@ mod tests {
                     .get_or_compute(key("same"), || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        Ok::<_, ()>(Bytes::from_static(b"body"))
+                        Ok::<_, ()>(complete(b"body"))
                     })
                     .await
             }));
@@ -311,9 +336,58 @@ mod tests {
         assert_eq!(r, Err("db"));
         assert!(cache.get(&key("x")).is_none());
         let r: Result<Bytes, &str> =
-            cache.get_or_compute(key("x"), || async { Ok(Bytes::from_static(b"ok")) }).await;
+            cache.get_or_compute(key("x"), || async { Ok(complete(b"ok")) }).await;
         assert_eq!(r.unwrap(), Bytes::from_static(b"ok"));
         assert!(cache.inner.lock().unwrap().inflight.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncacheable_results_reach_waiters_but_no_later_caller() {
+        let cache = SearchCache::new(Duration::from_secs(60), 10);
+        let partial = Bytes::from_static(b"partial");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, calls, body) = (cache.clone(), calls.clone(), partial.clone());
+                tokio::spawn(async move {
+                    cache
+                        .get_or_compute(key("slow"), || async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok::<_, ()>(Computed { body, cacheable: false })
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap(), partial);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache.is_empty());
+
+        let retry =
+            cache.get_or_compute(key("slow"), || async { Ok::<_, ()>(complete(b"full")) }).await;
+        assert_eq!(retry.unwrap(), Bytes::from_static(b"full"));
+        assert_eq!(cache.get(&key("slow")).unwrap(), Bytes::from_static(b"full"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_waiter_does_not_keep_an_uncacheable_result_alive() {
+        let cache = SearchCache::new(Duration::from_secs(60), 10);
+        let mut lingering = None;
+        let result = cache
+            .get_or_compute(key("slow"), || {
+                lingering = cache.inner.lock().unwrap().inflight.get(&key("slow")).cloned();
+                async { Ok::<_, ()>(Computed { body: Bytes::new(), cacheable: false }) }
+            })
+            .await;
+        assert_eq!(result.unwrap(), Bytes::new());
+        assert!(lingering.is_some());
+
+        let retry =
+            cache.get_or_compute(key("slow"), || async { Ok::<_, ()>(complete(b"full")) }).await;
+        assert_eq!(retry.unwrap(), Bytes::from_static(b"full"));
     }
 
     #[tokio::test]
@@ -335,7 +409,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                        Ok::<_, ()>(Bytes::from_static(b"body"))
+                        Ok::<_, ()>(complete(b"body"))
                     })
                     .await
                     .unwrap();
@@ -372,7 +446,7 @@ mod tests {
                     .get_or_compute(key("same"), || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(30)).await;
-                        Ok::<_, ()>(Bytes::from_static(b"body"))
+                        Ok::<_, ()>(complete(b"body"))
                     })
                     .await
             }));

@@ -36,18 +36,42 @@ fn dedup_ids(mut ids: Vec<i32>) -> Vec<i32> {
     ids
 }
 
+/// One page of search results plus the total match count.
+#[derive(Debug)]
+pub struct SearchPage<T> {
+    pub count: i64,
+    pub items: Vec<T>,
+    /// A step hit its `statement_timeout`: `items` may be missing matches, so
+    /// the page says nothing about what the database holds.
+    pub timed_out: bool,
+}
+
+struct BoundedRows {
+    rows: Vec<PgRow>,
+    timed_out: bool,
+}
+
+impl BoundedRows {
+    /// Take the rows of a later step, keeping an earlier step's timeout.
+    fn replace_with(&mut self, next: Self) {
+        self.rows = next.rows;
+        self.timed_out |= next.timed_out;
+    }
+}
+
 /// Rows of `query`, or none when it hits the session `statement_timeout`
 /// (SQLSTATE 57014): an over-broad search answers empty instead of failing.
 async fn fetch_bounded(
     query: sqlx::query::Query<'_, Postgres, PgArguments>,
     conn: &mut PgConnection,
-) -> Result<Vec<PgRow>, sqlx::Error> {
+) -> Result<BoundedRows, sqlx::Error> {
     match query.fetch_all(conn).await {
+        Ok(rows) => Ok(BoundedRows { rows, timed_out: false }),
         Err(e) if is_statement_timeout(&e) => {
             tracing::Span::current().record("search.timed_out", true);
-            Ok(Vec::new())
+            Ok(BoundedRows { rows: Vec::new(), timed_out: true })
         }
-        other => other,
+        Err(e) => Err(e),
     }
 }
 
@@ -62,7 +86,7 @@ async fn fetch_fuzzy(
     query: sqlx::query::Query<'_, Postgres, PgArguments>,
     conn: &mut PgConnection,
     knobs: SessionKnobs<'_>,
-) -> Result<Vec<PgRow>, sqlx::Error> {
+) -> Result<BoundedRows, sqlx::Error> {
     set_statement_timeout(conn, knobs.fuzzy_timeout_ms()).await?;
     let rows = fetch_bounded(query, conn).await;
     set_statement_timeout(conn, knobs.statement_timeout_ms).await?;
@@ -76,17 +100,17 @@ const CREDIT_SIMILARITY_THRESHOLD: f32 = 0.5;
 
 /// The credit ids an artist-qualified search is scoped to: full-text matches,
 /// else trigram matches under the fuzzy cap. `threshold` is the session's
-/// trigram cutoff, restored afterwards.
+/// trigram cutoff, restored afterwards. The flag reports a timed-out step.
 #[tracing::instrument(skip_all, fields(credits.count = tracing::field::Empty, search.timed_out = tracing::field::Empty), err(level = "info"))]
 async fn resolve_artist_credits(
     artist: &str,
     threshold: f64,
     knobs: SessionKnobs<'_>,
     conn: &mut PgConnection,
-) -> Result<Vec<i32>, sqlx::Error> {
-    let mut rows =
+) -> Result<(Vec<i32>, bool), sqlx::Error> {
+    let mut found =
         fetch_bounded(sqlx::query(queries::RESOLVE_ARTIST_CREDITS).bind(artist), conn).await?;
-    if rows.is_empty() {
+    if found.rows.is_empty() {
         sqlx::query("SELECT set_limit($1)")
             .bind(CREDIT_SIMILARITY_THRESHOLD)
             .execute(&mut *conn)
@@ -98,11 +122,11 @@ async fn resolve_artist_credits(
         )
         .await;
         sqlx::query("SELECT set_limit($1)").bind(threshold as f32).execute(&mut *conn).await?;
-        rows = fuzzy?;
+        found.replace_with(fuzzy?);
     }
-    let ids: Vec<i32> = rows.iter().filter_map(|r| r.try_get("id").ok()).collect();
+    let ids: Vec<i32> = found.rows.iter().filter_map(|r| r.try_get("id").ok()).collect();
     tracing::Span::current().record("credits.count", ids.len());
-    Ok(ids)
+    Ok((ids, found.timed_out))
 }
 
 /// The artist an artist-qualified search is scoped to. "Various Artists" has
@@ -433,7 +457,7 @@ pub async fn search_artists(
     offset: i64,
     threshold: f64,
     knobs: SessionKnobs<'_>,
-) -> Result<(i64, Vec<Artist>), sqlx::Error> {
+) -> Result<SearchPage<Artist>, sqlx::Error> {
     // SHIB-23: FTS + f_unaccent whole-word fast path across artist.name /
     // sort_name / artist_alias.name (3 UNION branches, de-duped by id with MAX
     // score so a name/sort_name/alias hit all compete). Accent-folded, so 'bjork'
@@ -442,6 +466,7 @@ pub async fn search_artists(
     // / alternate names), previously loaded per-row by FK but never searched.
     let mut conn = pool.acquire().await?;
     configure_search_session(&mut conn, threshold, knobs).await?;
+    let mut timed_out = false;
     let mut rows = sqlx::query(queries::SEARCH_ARTISTS)
         .bind(name)
         .bind(limit)
@@ -449,7 +474,7 @@ pub async fn search_artists(
         .fetch_all(&mut *conn)
         .await?;
     if rows.is_empty() {
-        rows = fetch_fuzzy(
+        BoundedRows { rows, timed_out } = fetch_fuzzy(
             sqlx::query(queries::SEARCH_ARTISTS_FUZZY).bind(name).bind(limit).bind(offset),
             &mut conn,
             knobs,
@@ -480,7 +505,7 @@ pub async fn search_artists(
             country: row.try_get("country").ok(),
         });
     }
-    Ok((total, artists))
+    Ok(SearchPage { count: total, items: artists, timed_out })
 }
 
 // ── Artist lookup ─────────────────────────────────────────
@@ -646,7 +671,7 @@ pub async fn search_releases(
     offset: i64,
     threshold: f64,
     knobs: SessionKnobs<'_>,
-) -> Result<(i64, Vec<Release>), sqlx::Error> {
+) -> Result<SearchPage<Release>, sqlx::Error> {
     // SHIB-22: FTS whole-word fast path (0.4ms warm vs ~350ms for the trigram `%`
     // scan), ranked by similarity() with an optional artist-credit similarity bonus
     // so title stays the dominant signal; trigram `%` fallback only when FTS matches
@@ -654,8 +679,9 @@ pub async fn search_releases(
     let mut conn = pool.acquire().await?;
     configure_search_session(&mut conn, threshold, knobs).await?;
     let year_i32 = filters.year.and_then(|y| y.parse::<i32>().ok());
-    let rows = if let Some(artist) = scoping_artist(filters.artist) {
-        let credits = resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
+    let BoundedRows { rows, timed_out } = if let Some(artist) = scoping_artist(filters.artist) {
+        let (credits, credits_timed_out) =
+            resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
         let scoped = |sql| {
             sqlx::query(sql)
                 .bind(title)
@@ -667,18 +693,21 @@ pub async fn search_releases(
                 .bind(offset)
                 .bind(&credits)
         };
-        let rows = if credits.is_empty() {
-            Vec::new()
-        } else {
-            fetch_bounded(scoped(queries::SEARCH_RELEASES_BY_ARTIST), &mut conn).await?
-        };
-        if rows.is_empty() && !credits.is_empty() {
-            fetch_fuzzy(scoped(queries::SEARCH_RELEASES_BY_ARTIST_FUZZY), &mut conn, knobs).await?
-        } else {
-            rows
+        let mut found = BoundedRows { rows: Vec::new(), timed_out: credits_timed_out };
+        if !credits.is_empty() {
+            found.replace_with(
+                fetch_bounded(scoped(queries::SEARCH_RELEASES_BY_ARTIST), &mut conn).await?,
+            );
+            if found.rows.is_empty() {
+                found.replace_with(
+                    fetch_fuzzy(scoped(queries::SEARCH_RELEASES_BY_ARTIST_FUZZY), &mut conn, knobs)
+                        .await?,
+                );
+            }
         }
+        found
     } else {
-        let rows = fetch_bounded(
+        let mut found = fetch_bounded(
             sqlx::query(queries::SEARCH_RELEASES)
                 .bind(title)
                 .bind(filters.artist)
@@ -690,8 +719,8 @@ pub async fn search_releases(
             &mut conn,
         )
         .await?;
-        if rows.is_empty() {
-            fetch_fuzzy(
+        if found.rows.is_empty() {
+            let fuzzy = fetch_fuzzy(
                 sqlx::query(queries::SEARCH_RELEASES_FUZZY)
                     .bind(title)
                     .bind(filters.artist)
@@ -703,14 +732,15 @@ pub async fn search_releases(
                 &mut conn,
                 knobs,
             )
-            .await?
-        } else {
-            rows
+            .await?;
+            found.replace_with(fuzzy);
         }
+        found
     };
     drop(conn);
-    let total = total_from(&rows);
-    Ok((total, hydrate_release_search_rows(pool, rows).await?))
+    let count = total_from(&rows);
+    let items = hydrate_release_search_rows(pool, rows).await?;
+    Ok(SearchPage { count, items, timed_out })
 }
 
 /// `GET /ws/2/release?query=arid:{mbid} [AND primarytype:.. AND status:..]`
@@ -1116,7 +1146,7 @@ pub async fn search_recordings(
     offset: i64,
     threshold: f64,
     knobs: SessionKnobs<'_>,
-) -> Result<(i64, Vec<Recording>), sqlx::Error> {
+) -> Result<SearchPage<Recording>, sqlx::Error> {
     // SHIB-22: FTS whole-word fast path, ranked by similarity(); trigram `%`
     // fallback only when FTS matches nothing. Recording is 36M rows, where the old
     // trigram-`%`-primary scan timed out — FTS reduces the candidate set to the
@@ -1125,23 +1155,30 @@ pub async fn search_recordings(
     configure_search_session(&mut conn, threshold, knobs).await?;
     // Title-only recording searches get no trigram fallback: a `%` scan of the
     // recording table can run for minutes past its statement_timeout.
-    let rows = match scoping_artist(artist) {
+    let BoundedRows { rows, timed_out } = match scoping_artist(artist) {
         Some(artist) => {
-            let credits = resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
+            let (credits, credits_timed_out) =
+                resolve_artist_credits(artist, threshold, knobs, &mut conn).await?;
             let scoped = |sql| {
                 sqlx::query(sql).bind(title).bind(artist).bind(limit).bind(offset).bind(&credits)
             };
-            let rows = if credits.is_empty() {
-                Vec::new()
-            } else {
-                fetch_bounded(scoped(queries::SEARCH_RECORDINGS_BY_ARTIST), &mut conn).await?
-            };
-            if rows.is_empty() && !credits.is_empty() {
-                fetch_fuzzy(scoped(queries::SEARCH_RECORDINGS_BY_ARTIST_FUZZY), &mut conn, knobs)
-                    .await?
-            } else {
-                rows
+            let mut found = BoundedRows { rows: Vec::new(), timed_out: credits_timed_out };
+            if !credits.is_empty() {
+                found.replace_with(
+                    fetch_bounded(scoped(queries::SEARCH_RECORDINGS_BY_ARTIST), &mut conn).await?,
+                );
+                if found.rows.is_empty() {
+                    found.replace_with(
+                        fetch_fuzzy(
+                            scoped(queries::SEARCH_RECORDINGS_BY_ARTIST_FUZZY),
+                            &mut conn,
+                            knobs,
+                        )
+                        .await?,
+                    );
+                }
             }
+            found
         }
         None => {
             fetch_bounded(
@@ -1188,7 +1225,7 @@ pub async fn search_recordings(
             releases,
         });
     }
-    Ok((total, recordings))
+    Ok(SearchPage { count: total, items: recordings, timed_out })
 }
 
 // ── Recording lookup ──────────────────────────────────────
