@@ -530,7 +530,8 @@ fn merge_live_results(results: &mut Vec<Value>, live: &Value) {
 /// Local-first: search the deployed index (`tmdb_id_index` + IMDb akas)
 /// FIRST; on a thin or empty local result, fall through to the live API and MERGE
 /// (dedupe by id). Cache holds the merged payload so the second identical call is
-/// served without re-hitting upstream.
+/// served without re-hitting upstream. A payload that needed the live API but did
+/// not get it is served uncached, so the next call tries upstream again.
 #[tracing::instrument(skip_all, fields(tmdb.kind = kind, search.query = tracing::field::Empty))]
 async fn search(state: &Arc<AppState>, kind: &str, params: &Value) -> Response {
     let Some(query) = search_query(params) else {
@@ -571,7 +572,10 @@ async fn search(state: &Arc<AppState>, kind: &str, params: &Value) -> Response {
 
     // 2) Fall through to the live API and merge on a thin/miss local result, or
     //    when local results still lack fields consumers score on.
-    if search::is_thin_result(&renderable) || any_result_missing_fields(&payload, kind) {
+    let needs_live =
+        search::is_thin_result(&renderable) || any_result_missing_fields(&payload, kind);
+    let mut live_merged = false;
+    if needs_live {
         if let Some(key) = state.config.tmdb_api_key.as_deref() {
             let path = format!("search/{kind}");
             match upstream_get(&state.config.tmdb_api_base, key, &path, &[("query", query)]).await {
@@ -581,6 +585,7 @@ async fn search(state: &Arc<AppState>, kind: &str, params: &Value) -> Response {
                         merge_live_results(&mut results, &live);
                         payload["results"] = json!(results);
                     }
+                    live_merged = true;
                 }
                 Err(e) => tracing::warn!(error = %e, kind, "tmdb search upstream failed"),
             }
@@ -598,7 +603,9 @@ async fn search(state: &Arc<AppState>, kind: &str, params: &Value) -> Response {
 
     ensure_result_fields(&mut payload, kind);
     finalize_envelope(&mut payload);
-    cache_put(state, cache_id, &cache_kind, &payload).await;
+    if live_merged || !needs_live {
+        cache_put(state, cache_id, &cache_kind, &payload).await;
+    }
     rewrite_image_urls(state.config.caache_base_url.as_deref(), &mut payload);
     Json(payload).into_response()
 }

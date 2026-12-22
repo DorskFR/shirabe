@@ -201,7 +201,8 @@ non-latin resolution) is probed first; on a thin/empty local result the live API
 is consulted and merged (deduped by `id`, ranked by `popularity`). Results
 always carry the full TMDB search envelope (single-page semantics) and the
 score-bearing fields (`original_title`/`original_name`, dates, `overview`) are
-guaranteed present.
+guaranteed present. When the live API is needed but fails, the local result is
+served as is and not cached, so the next call tries the live API again.
 
 Detail lookups honour `append_to_response`: the client's sections are unioned
 with the facade's own per-kind set (movie: `external_ids,release_dates`; tv:
