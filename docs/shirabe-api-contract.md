@@ -79,7 +79,7 @@ failures:
 | TMDB `/3` | `{ "status_code": <n>, "status_message": "…" }` | 400 (code 22/34), 502 upstream (code 11), 503 not configured (code 7) |
 | TheTVDB `/v4` | `{ "status": "failure", "message": "…" }` | 400 invalid id/season type/language/season/page, 502 upstream, 503 not configured |
 | fanart.tv `/v3` | `{ "status": "error", "error message": "…" }` — but an upstream **404 passes through** with the upstream body (authoritative "no artwork", safe to negative-cache) | 400 invalid id (not alphanumeric/hyphen), 404 passthrough, 502 upstream, 503 not configured |
-| Cover Art `/release`, `/_ia` | plain-text bodies | 403 forbidden host (SSRF guard), 502 upstream (`upstream error`, `upstream body error`, `upstream body too large`) |
+| Cover Art `/release`, `/_ia` | plain-text bodies | 403 forbidden host (not on the `/_ia` allowlist), 502 upstream (`upstream error`, `upstream body error`, `upstream body too large`, `upstream body is not an image`) |
 
 "Not configured" (503) means the server-side key is unset and the request could
 not be served from cache; the server still boots and serves everything else.
@@ -249,14 +249,29 @@ Two layers:
   bouncing any further CDN redirect back through `/_ia/`, and caches bytes on
   disk (30 d positive / 6 h negative TTL, ~9 GiB budget with oldest-mtime
   eviction, single-flight per key). An `X-Cache-Status: HIT|MISS` header reports
-  disposition. SSRF guard: HTTPS-only, explicit ports refused, and any host that
-  is or resolves to a non-public address (private, loopback, link-local, CGNAT,
-  unique-local, multicast, reserved, benchmarking, documentation, or an IPv6
-  mapped/compatible/NAT64/6to4 form embedding one) is rejected with 403. The
-  vetted addresses are the ones the proxy connects to, so a DNS answer cannot
-  change between the check and the connection. Requests are rate-limited per
+  disposition. Requests are rate-limited per
   client (token bucket, default 50/s, burst 500); over the limit answers `429`
   `{"error":"shirabe: rate limited"}` with `Retry-After`.
+
+`/_ia` is not an open proxy:
+
+- **Hosts** — HTTPS only, and `{host}` must be exactly `archive.org`,
+  `coverartarchive.org`, `image.tmdb.org`, `artworks.thetvdb.com` or
+  `assets.fanart.tv`, or a subdomain of `archive.org`. Anything else (other
+  hosts, IP literals, userinfo, ports) answers `403` `forbidden host`, cached or
+  not. An allowed name that resolves to a non-public address is refused too; the
+  vetted addresses are the ones the proxy connects to.
+- **Redirects** — every upstream redirect target, from either layer, passes the
+  same check: an allowed one comes back as a local `/_ia/<host>/<path>`
+  `Location`, any other answers `403` `forbidden host`.
+- **Content types** — `image/*` passes through unchanged. An HTML or XML body is
+  never relayed: a 200 becomes `502`, an error status such as `404` is kept, both
+  with the plain-text body `upstream body is not an image`. Any other type is
+  served as `application/octet-stream`.
+- **Headers** — every `/_ia/` response, errors included, carries
+  `X-Content-Type-Options: nosniff`,
+  `Content-Security-Policy: default-src 'none'; sandbox` and
+  `Content-Disposition: inline`.
 
 Both layers cap upstream bodies at **20 MiB**: a larger `Content-Length` is
 refused before the body is read, and a chunked body is aborted the moment it

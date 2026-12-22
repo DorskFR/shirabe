@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn;
 use axum::routing::get;
 use sqlx::PgPool;
 
@@ -186,6 +187,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     app.fallback(error::no_such_route)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(from_fn(facades::coverart::ia_security_headers))
         .layer(telemetry::server::trace_layer())
         .with_state(state)
 }

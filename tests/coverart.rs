@@ -149,25 +149,140 @@ async fn ia_bytes_are_cached_mount_invariantly() {
     assert_eq!(body_bytes(second).await, png);
 }
 
+fn assert_inert(resp: &axum::response::Response, what: &str) {
+    let h = resp.headers();
+    for (name, want) in [
+        ("x-content-type-options", "nosniff"),
+        ("content-security-policy", "default-src 'none'; sandbox"),
+        ("content-disposition", "inline"),
+    ] {
+        assert_eq!(h.get(name).map(|v| v.to_str().unwrap()), Some(want), "{what}: {name}");
+    }
+}
+
 #[tokio::test]
-async fn ia_upstream_redirect_bounces_back_through_local_ia() {
+async fn ia_redirect_hops_follow_the_host_allowlist() {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/bounce.jpg"))
-        .respond_with(
-            ResponseTemplate::new(302)
-                .insert_header("location", "https://cdn.example.org/real.jpg"),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
+    let host = server.uri().trim_start_matches("http://").to_string();
+    let hops = [
+        ("https://dn710006.ca.archive.org/r.jpg", Some("/_ia/dn710006.ca.archive.org/r.jpg")),
+        ("https://cdn.example.org/r.jpg", None),
+        ("//cdn.example.org/r.jpg", None),
+        ("https://evilarchive.org/r.jpg", None),
+        ("https://archive.org.evil.example/r.jpg", None),
+    ];
+    for (i, (to, _)) in hops.iter().enumerate() {
+        for from in [format!("/bounce/{i}"), format!("/release/{i}")] {
+            Mock::given(method("GET"))
+                .and(path(from))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", *to))
+                .mount(&server)
+                .await;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = coverart_state(&server.uri(), &dir, true);
+    for (i, (to, want)) in hops.iter().enumerate() {
+        for uri in [format!("/_ia/{host}/bounce/{i}"), format!("/release/{i}")] {
+            let resp = send(&st, "GET", &uri).await;
+            let location = resp.headers().get("location").map(|v| v.to_str().unwrap());
+            assert_eq!(location, *want, "{uri} -> {to}");
+            let status = if want.is_some() { StatusCode::FOUND } else { StatusCode::FORBIDDEN };
+            assert_eq!(resp.status(), status, "{uri} -> {to}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ia_refuses_hosts_off_the_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = coverart_state("http://unused.invalid", &dir, false);
+    for host in ["example.com", "evilarchive.org", "archive.org.evil.example", "1.1.1.1"] {
+        for uri in [
+            format!("/_ia/{host}/"),
+            format!("/_ia/{host}/x.jpg"),
+            format!("/coverart/_ia/{host}/x.jpg"),
+        ] {
+            let resp = send(&st, "GET", &uri).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert_inert(&resp, &uri);
+            assert_eq!(body_bytes(resp).await, b"forbidden host", "{uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ia_serves_only_image_types_and_every_answer_is_inert() {
+    let server = MockServer::start().await;
+    let host = server.uri().trim_start_matches("http://").to_string();
+    let octets = "application/octet-stream";
+    let plain = "text/plain; charset=utf-8";
+    let withheld = "upstream body is not an image";
+    let cases = [
+        (
+            "a.jpg",
+            200,
+            "image/jpeg; charset=UTF-8",
+            200,
+            "image/jpeg; charset=UTF-8",
+            "BODY",
+            "HIT",
+        ),
+        ("a.svg", 200, "image/svg+xml", 200, "image/svg+xml", "BODY", "HIT"),
+        ("a.json", 200, "application/json", 200, octets, "BODY", "HIT"),
+        ("a.html", 200, "text/html", 502, plain, withheld, "MISS"),
+        ("gone.jpg", 404, "text/html", 404, plain, withheld, "HIT"),
+        ("down.jpg", 503, "text/html", 503, plain, withheld, "MISS"),
+    ];
+    for (name, status, ct, ..) in cases {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(ResponseTemplate::new(status).set_body_raw("BODY", ct))
+            .mount(&server)
+            .await;
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let st = coverart_state("http://unused.invalid", &dir, true);
-    let host = server.uri().trim_start_matches("http://").to_string();
-    let resp = send(&st, "GET", &format!("/_ia/{host}/bounce.jpg")).await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(resp.headers().get("location").unwrap(), "/_ia/cdn.example.org/real.jpg");
+    for (name, _, _, status, ct, body, second) in cases {
+        for cache in ["MISS", second] {
+            let resp = send(&st, "GET", &format!("/_ia/{host}/{name}")).await;
+            assert_eq!(resp.status().as_u16(), status, "{name}");
+            assert_eq!(resp.headers()["x-cache-status"], cache, "{name}");
+            assert_eq!(resp.headers()["content-type"], ct, "{name}");
+            assert_inert(&resp, name);
+            assert_eq!(body_bytes(resp).await, body.as_bytes(), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ia_answers_outside_the_handler_are_inert_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().to_str().unwrap();
+    let st = state(&[
+        "--coverart-cache-dir",
+        dir,
+        "--ia-rate-limit-per-sec",
+        "1",
+        "--ia-rate-limit-burst",
+        "2",
+    ]);
+    for (verb, uri, status) in [
+        ("POST", "/_ia/archive.org/x.jpg", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "/_ia/archive.org", StatusCode::NOT_FOUND),
+        ("GET", "/_ia/", StatusCode::NOT_FOUND),
+        ("GET", "/_ia/example.com/x.jpg", StatusCode::FORBIDDEN),
+        ("GET", "/coverart/_ia/example.com/x.jpg", StatusCode::FORBIDDEN),
+        ("GET", "/_ia/example.com/x.jpg", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let resp = send(&st, verb, uri).await;
+        assert_eq!(resp.status(), status, "{verb} {uri}");
+        assert_inert(&resp, uri);
+    }
+    let resp = send(&st, "GET", "/version").await;
+    assert!(resp.headers().get("content-security-policy").is_none(), "scoped to /_ia");
 }
 
 #[tokio::test]

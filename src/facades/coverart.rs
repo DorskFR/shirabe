@@ -14,14 +14,18 @@
 //!   caches the bytes on disk (30d positive, 6h negative) with single-flight per
 //!   key and an `X-Cache-Status` header.
 //!
-//! SSRF: the byte layer is HTTPS-only and refuses any host that is, or resolves
-//! to, a non-public address (private, loopback, link-local, CGNAT, unique-local,
-//! multicast, reserved, tunnel/translation prefixes embedding such an address).
-//! The check lives in the client's DNS resolver, so the vetted addresses are the
-//! ones the socket connects to — a 0-TTL name cannot swap in a private address
-//! between check and connect. IP literals bypass hyper's resolver and are vetted
-//! up front. This is the in-app equivalent of `caache`'s public-:443-only egress
-//! NetworkPolicy.
+//! The byte layer is reachable without authentication, so it is neither an open
+//! proxy nor a way to run content on this origin:
+//!
+//! - It only fetches over HTTPS from [`IA_ALLOWED_HOSTS`] and subdomains of
+//!   `archive.org`. The check covers the requested host, before the cache is
+//!   read, and every redirect target handed back to the client.
+//! - Allowed names still resolve through a guard refusing any non-public address.
+//!   It lives in the client's DNS resolver, so the vetted addresses are the ones
+//!   the socket connects to: a 0-TTL name cannot swap in a private address
+//!   between check and connect.
+//! - Only `image/*` types pass through, markup bodies are withheld, and every
+//!   response carries `nosniff` and a sandboxing CSP (SVG is active content).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -32,8 +36,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{OriginalUri, Path, Request, State};
-use axum::http::header::{CONTENT_TYPE, LOCATION};
+use axum::extract::{OriginalUri, Request, State};
+use axum::http::header::{
+    CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -173,17 +179,34 @@ struct Meta {
 /// Build the Cover Art route group, merged in `build_router` alongside the other
 /// facades.
 pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let ia = get(ia_passthrough).route_layer(from_fn_with_state(state.clone(), ia_rate_limit));
     Router::new()
-        .route(
-            "/_ia/{host}/{*path}",
-            get(ia_passthrough).route_layer(from_fn_with_state(state.clone(), ia_rate_limit)),
-        )
+        .route("/_ia/{host}/", ia.clone())
+        .route("/_ia/{host}/{*path}", ia)
         .route("/release/{*rest}", get(release))
         .route("/release-group/{*rest}", get(release_group))
 }
 
 async fn ia_rate_limit(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     rate_limit::enforce(&state.coverart.ia_limiter, req, next).await
+}
+
+/// Keep anything answered under `/_ia/` inert in a browser. Applied to the whole
+/// router so rate-limit, 404 and 405 answers carry the headers too.
+pub async fn ia_security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_ia = path.strip_prefix("/coverart").unwrap_or(path).starts_with("/_ia");
+    let mut resp = next.run(req).await;
+    if is_ia {
+        let headers = resp.headers_mut();
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    }
+    resp
 }
 
 #[tracing::instrument(skip_all)]
@@ -229,13 +252,9 @@ async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
     };
     let status = to_axum_status(resp.status());
     if status.is_redirection()
-        && let Some(local) = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(rewrite_location_to_ia)
+        && let Some(location) = resp_location(&resp)
     {
-        return redirect_response(status, &local);
+        return bounce_through_ia(ca, status, resp.url(), location);
     }
     let ct = resp_content_type(&resp);
     let body = match read_capped(resp, MAX_BODY_BYTES).await {
@@ -248,39 +267,34 @@ async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
     body_response(status, ct.as_deref(), body, "MISS")
 }
 
-#[tracing::instrument(skip_all, fields(server.address = %host, cache.hit = tracing::field::Empty))]
+#[tracing::instrument(skip_all, fields(server.address = tracing::field::Empty, cache.hit = tracing::field::Empty))]
 async fn ia_passthrough(
     State(state): State<Arc<AppState>>,
-    Path((host, _path)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
     let ca = &state.coverart;
+    let target = ia_rest(uri.path());
+    let host = target.split_once('/').map_or(target, |(host, _)| host);
+    tracing::Span::current().record("server.address", host);
 
-    let scheme = if ca.insecure_ia { "http" } else { "https" };
-    let guarded = ia_upstream_url(scheme, uri.path(), uri.query()).and_then(|url| {
-        if ca.insecure_ia { Ok(url) } else { guard_ia_url(&url, &host).map(|()| url) }
-    });
-    let url = match guarded {
+    let url = match ia_upstream_url(target, uri.query(), ca.insecure_ia) {
         Ok(url) => url,
-        Err(reason) => {
-            tracing::warn!(host, reason, "coverart /_ia host rejected");
-            return (StatusCode::FORBIDDEN, "forbidden host").into_response();
-        }
+        Err(reason) => return forbidden_host(host, reason),
     };
 
     let key = ia_cache_key(uri.path(), uri.query());
     let pos = ca.positive_ttl.as_secs();
     let neg = ca.negative_ttl.as_secs();
     let span = tracing::Span::current();
-    if let Some((status, ct, body)) = cache_get(ca, &key, pos, neg).await {
+    if let Some((status, ct, body)) = ia_cache_get(ca, &key, pos, neg).await {
         span.record("cache.hit", true);
-        return cached_response(status, ct.as_deref(), body);
+        return ia_response(status, ct.as_deref(), body, "HIT");
     }
 
     let _lease = ca.locks.acquire(&key).await;
-    if let Some((status, ct, body)) = cache_get(ca, &key, pos, neg).await {
+    if let Some((status, ct, body)) = ia_cache_get(ca, &key, pos, neg).await {
         span.record("cache.hit", true);
-        return cached_response(status, ct.as_deref(), body);
+        return ia_response(status, ct.as_deref(), body, "HIT");
     }
     span.record("cache.hit", false);
 
@@ -288,8 +302,7 @@ async fn ia_passthrough(
         Ok(resp) => resp,
         Err(e) => {
             if let Some(reason) = blocked_host_reason(&e) {
-                tracing::warn!(host, reason, "coverart /_ia host rejected");
-                return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+                return forbidden_host(host, reason);
             }
             tracing::warn!(error = %e, url = %url, "coverart /_ia upstream request failed");
             return (StatusCode::BAD_GATEWAY, "upstream error").into_response();
@@ -297,13 +310,9 @@ async fn ia_passthrough(
     };
     let status = to_axum_status(resp.status());
     if status.is_redirection()
-        && let Some(local) = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(rewrite_location_to_ia)
+        && let Some(location) = resp_location(&resp)
     {
-        return redirect_response(status, &local);
+        return bounce_through_ia(ca, status, resp.url(), location);
     }
 
     let ct = resp_content_type(&resp);
@@ -311,10 +320,79 @@ async fn ia_passthrough(
         Ok(body) => body,
         Err(e) => return e.into_response("coverart /_ia"),
     };
-    if status == StatusCode::OK || status == StatusCode::NOT_FOUND {
+    let cacheable = match status {
+        StatusCode::OK => !is_markup(ct.as_deref()),
+        status => status == StatusCode::NOT_FOUND,
+    };
+    if cacheable {
         cache_put(ca, &key, status.as_u16(), ct.as_deref(), &body).await;
     }
-    body_response(status, ct.as_deref(), body, "MISS")
+    ia_response(status, ct.as_deref(), body, "MISS")
+}
+
+fn forbidden_host(host: &str, reason: &str) -> Response {
+    tracing::warn!(host, reason, "coverart /_ia host rejected");
+    (StatusCode::FORBIDDEN, "forbidden host").into_response()
+}
+
+/// [`cache_get`] minus 200 entries holding markup, which are fetched again.
+async fn ia_cache_get(
+    ca: &CoverArtState,
+    key: &str,
+    positive_ttl: u64,
+    negative_ttl: u64,
+) -> Option<(StatusCode, Option<String>, Vec<u8>)> {
+    cache_get(ca, key, positive_ttl, negative_ttl)
+        .await
+        .filter(|(status, ct, _)| *status != StatusCode::OK || !is_markup(ct.as_deref()))
+}
+
+/// Relay an upstream body, withholding markup. An error status survives without
+/// its body: consumers read a 404 as an authoritative miss.
+fn ia_response(
+    status: StatusCode,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+    cache_status: &'static str,
+) -> Response {
+    if is_markup(content_type) {
+        let status = if status.is_success() { StatusCode::BAD_GATEWAY } else { status };
+        let text = Some("text/plain; charset=utf-8");
+        return body_response(
+            status,
+            text,
+            b"upstream body is not an image".to_vec(),
+            cache_status,
+        );
+    }
+    body_response(status, Some(ia_content_type(content_type)), body, cache_status)
+}
+
+/// The type/subtype of a `Content-Type`, lowercased, without its parameters.
+fn mime_essence(content_type: &str) -> String {
+    content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+/// HTML or XML that is not an image type.
+fn is_markup(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let essence = mime_essence(ct);
+        ia_content_type(Some(ct)) != ct && (essence.contains("html") || essence.contains("xml"))
+    })
+}
+
+/// `upstream` if it is a well-formed `image/*` type, else a type no browser
+/// renders. A comma is refused because browsers take the last type of a list.
+fn ia_content_type(upstream: Option<&str>) -> &str {
+    upstream
+        .filter(|ct| {
+            !ct.contains(',')
+                && mime_essence(ct).strip_prefix("image/").is_some_and(|sub| {
+                    !sub.is_empty()
+                        && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+                })
+        })
+        .unwrap_or("application/octet-stream")
 }
 
 enum BodyError {
@@ -515,19 +593,45 @@ fn ia_cache_key(path: &str, query: Option<&str>) -> String {
     query.map_or_else(|| format!("/_ia/{rest}"), |q| format!("/_ia/{rest}?{q}"))
 }
 
-/// Rewrite an absolute upstream redirect `Location` to the local `/_ia/` bounce so
-/// the client fetches the bytes back through this proxy. Non-absolute values pass
-/// through unchanged.
-#[must_use]
-fn rewrite_location_to_ia(location: &str) -> String {
-    let host_and_path = if let Some(rest) = location.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = location.strip_prefix("http://") {
-        rest
-    } else {
-        return location.to_string();
-    };
-    format!("/_ia/{host_and_path}")
+/// Answer an upstream redirect with its target rewritten to the local `/_ia/`
+/// form, so the client fetches it back through this proxy, or refuse it when that
+/// target is not a host the byte layer serves.
+fn bounce_through_ia(
+    ca: &CoverArtState,
+    status: StatusCode,
+    from: &reqwest::Url,
+    location: &str,
+) -> Response {
+    match ia_location(from, location, ca.insecure_ia) {
+        Ok(local) => redirect_response(status, &local),
+        Err(reason) => {
+            let target = from.join(location).ok();
+            forbidden_host(target.as_ref().and_then(|url| url.host_str()).unwrap_or(""), reason)
+        }
+    }
+}
+
+/// The local `/_ia/<host>/<path>[?<query>]` form of a redirect `location` sent by
+/// `from`, resolving relative and protocol-relative values.
+fn ia_location(
+    from: &reqwest::Url,
+    location: &str,
+    insecure: bool,
+) -> Result<String, &'static str> {
+    let url = from.join(location).map_err(|_| "unparseable redirect location")?;
+    let url = guard_ia_url(url, insecure)?;
+    let mut local = format!("/_ia/{}", authority(&url));
+    local.push_str(url.path());
+    if let Some(query) = url.query() {
+        local.push('?');
+        local.push_str(query);
+    }
+    Ok(local)
+}
+
+fn authority(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
 }
 
 /// A host the byte layer refuses to connect to.
@@ -583,48 +687,68 @@ fn blocked_host_reason(e: &reqwest::Error) -> Option<&'static str> {
     None
 }
 
-fn ia_upstream_url(
-    scheme: &str,
-    path: &str,
-    query: Option<&str>,
-) -> Result<reqwest::Url, &'static str> {
-    let mut url = format!("{scheme}://{}", ia_rest(path));
-    if let Some(q) = query {
-        url.push('?');
-        url.push_str(q);
-    }
-    reqwest::Url::parse(&url).map_err(|_| "unparseable upstream url")
+/// Hosts the byte layer serves, matched exactly: where Cover Art Archive redirects
+/// to and where the facades' rewritten artwork URLs point. `archive.org` also
+/// covers its subdomains, since it redirects to per-item CDN nodes.
+const IA_ALLOWED_HOSTS: &[&str] = &[
+    "archive.org",
+    "coverartarchive.org",
+    "image.tmdb.org",
+    "artworks.thetvdb.com",
+    "assets.fanart.tv",
+];
+
+fn ia_host_allowed(host: &str) -> bool {
+    IA_ALLOWED_HOSTS.contains(&host)
+        || host.strip_suffix(".archive.org").is_some_and(|sub| !sub.is_empty())
 }
 
-/// Up-front SSRF guard on the parsed URL, i.e. the host hyper actually dials,
-/// for what the client resolver never sees: userinfo, an explicit port (HTTPS
-/// :443 is enforced by construction) and IP hosts, which hyper connects to
-/// without resolving. The WHATWG parser turns `2130706433`, `127.1` or
-/// `0x7f.0.0.1` into an IPv4 host, so those are vetted here, not left to the
-/// resolver as names. Names are vetted by [`PublicOnlyResolver`] at connect.
-fn guard_ia_url(url: &reqwest::Url, segment: &str) -> Result<(), &'static str> {
-    if url.scheme() != "https" {
-        return Err("non-https scheme");
+/// The upstream URL for the raw `host/path` remainder of a request.
+fn ia_upstream_url(
+    rest: &str,
+    query: Option<&str>,
+    insecure: bool,
+) -> Result<reqwest::Url, &'static str> {
+    let mut raw = format!("https://{rest}");
+    if let Some(q) = query {
+        raw.push('?');
+        raw.push_str(q);
+    }
+    let url = reqwest::Url::parse(&raw).map_err(|_| "unparseable upstream url")?;
+    let url = guard_ia_url(url, insecure)?;
+    let segment = rest.split_once('/').map_or(rest, |(host, _)| host);
+    if !authority(&url).eq_ignore_ascii_case(segment) {
+        return Err("host differs from the requested segment");
+    }
+    Ok(url)
+}
+
+/// Vet the host hyper would dial, as the WHATWG parser sees it, and force HTTPS.
+/// `insecure` is the test seam: local hosts are dialled over plain HTTP on any
+/// port, every other host goes through the same checks as in production.
+fn guard_ia_url(mut url: reqwest::Url, insecure: bool) -> Result<reqwest::Url, &'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("unsupported scheme");
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("userinfo not allowed");
     }
-    if url.port().is_some() {
+    let host = url.host_str().unwrap_or_default();
+    let local = insecure && is_local_host(host);
+    if !local && !ia_host_allowed(host) {
+        return Err("host not allowlisted");
+    }
+    let scheme = if local { "http" } else { "https" };
+    url.set_scheme(scheme).map_err(|()| "unsupported scheme")?;
+    if !local && url.port().is_some() {
         return Err("explicit port not allowed");
     }
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-        return Err("empty host");
-    };
+    Ok(url)
+}
+
+fn is_local_host(host: &str) -> bool {
     let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    if let Ok(ip) = bare.parse::<IpAddr>()
-        && ip_is_blocked(ip)
-    {
-        return Err("non-public address");
-    }
-    if !host.eq_ignore_ascii_case(segment) {
-        return Err("host differs from the requested segment");
-    }
-    Ok(())
+    host == "localhost" || bare.parse::<IpAddr>().is_ok_and(ip_is_blocked)
 }
 
 /// Is `ip` outside the public unicast space the byte layer may reach?
@@ -692,6 +816,10 @@ fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 
 fn to_axum_status(status: reqwest::StatusCode) -> StatusCode {
     StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
+}
+
+fn resp_location(resp: &reqwest::Response) -> Option<&str> {
+    resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
 }
 
 fn resp_content_type(resp: &reqwest::Response) -> Option<String> {
@@ -769,25 +897,42 @@ mod tests {
         assert_eq!(strip_mount_prefix("/coverartist/x"), "/coverartist/x");
     }
 
-    #[test]
-    fn rewrites_caa_location_to_local_ia() {
-        assert_eq!(
-            rewrite_location_to_ia("https://archive.org/download/mbid-x/front.jpg"),
-            "/_ia/archive.org/download/mbid-x/front.jpg"
-        );
-        assert_eq!(
-            rewrite_location_to_ia("http://ia800000.us.archive.org/12/items/x/y.jpg"),
-            "/_ia/ia800000.us.archive.org/12/items/x/y.jpg"
-        );
+    fn location(from: &str, to: &str) -> Result<String, &'static str> {
+        ia_location(&from.parse().unwrap(), to, false)
     }
 
     #[test]
-    fn rewrite_location_preserves_query_and_passes_relative() {
-        assert_eq!(
-            rewrite_location_to_ia("https://host/path?sig=abc&e=1"),
-            "/_ia/host/path?sig=abc&e=1"
-        );
-        assert_eq!(rewrite_location_to_ia("/already/relative"), "/already/relative");
+    fn redirect_targets_are_rewritten_to_local_ia() {
+        let from = "https://archive.org/download/mbid-x/front.jpg";
+        for (to, want) in [
+            ("https://archive.org/download/x/y.jpg", "/_ia/archive.org/download/x/y.jpg"),
+            (
+                "http://ia800000.us.archive.org/12/items/x/y.jpg?sig=abc&e=1",
+                "/_ia/ia800000.us.archive.org/12/items/x/y.jpg?sig=abc&e=1",
+            ),
+            ("//dn710006.ca.archive.org/y.jpg", "/_ia/dn710006.ca.archive.org/y.jpg"),
+            ("/download/x/a%20b.jpg", "/_ia/archive.org/download/x/a%20b.jpg"),
+            ("other.jpg", "/_ia/archive.org/download/mbid-x/other.jpg"),
+        ] {
+            assert_eq!(location(from, to).as_deref(), Ok(want), "{to}");
+        }
+    }
+
+    #[test]
+    fn redirect_targets_off_the_allowlist_are_refused() {
+        for to in [
+            "https://evil.example/x.html",
+            "//evil.example/x.html",
+            "https://evilarchive.org/x.jpg",
+            "https://archive.org.evil.example/x.jpg",
+            "https://archive.org@evil.example/x.jpg",
+            "https://archive.org:8443/x.jpg",
+            "http://127.0.0.1/x.jpg",
+            "javascript:alert(1)",
+            "data:text/html,x",
+        ] {
+            assert!(location("https://archive.org/a.jpg", to).is_err(), "{to}");
+        }
     }
 
     #[test]
@@ -866,50 +1011,146 @@ mod tests {
     }
 
     #[test]
-    fn guard_rejects_ports_and_private_literals_but_defers_names() {
-        let guard = |host: &str| {
-            ia_upstream_url("https", &format!("/_ia/{host}/x.jpg"), None)
-                .and_then(|url| guard_ia_url(&url, host))
-        };
-        assert!(guard("").is_err());
-        assert_eq!(guard("archive.org:443"), Err("host differs from the requested segment"));
-        assert_eq!(guard("archive.org:8443"), Err("explicit port not allowed"));
-        assert_eq!(guard("[::1]"), Err("non-public address"));
-        assert_eq!(guard("127.0.0.1"), Err("non-public address"));
-        assert_eq!(guard("10.1.2.3"), Err("non-public address"));
-        assert_eq!(guard("100.64.0.1"), Err("non-public address"));
-        assert_eq!(guard("1.1.1.1"), Ok(()));
-        assert_eq!(guard("archive.org"), Ok(()));
-        assert_eq!(guard("Archive.org"), Ok(()));
-        assert_eq!(guard("localhost"), Ok(()));
+    fn upstream_url_only_dials_allowlisted_hosts() {
+        for host in [
+            "archive.org",
+            "Archive.org",
+            "ia800000.us.archive.org",
+            "dn710006.ca.archive.org",
+            "coverartarchive.org",
+            "image.tmdb.org",
+            "artworks.thetvdb.com",
+            "assets.fanart.tv",
+        ] {
+            let url = ia_upstream_url(&format!("{host}/a%20b.jpg"), Some("x=1"), false).unwrap();
+            assert_eq!(url.as_str(), format!("https://{}/a%20b.jpg?x=1", host.to_lowercase()));
+        }
+        for host in [
+            "",
+            "example.com",
+            "evilarchive.org",
+            "archive.org.evil.example",
+            ".archive.org",
+            "archive.org.",
+            "evil.image.tmdb.org",
+            "xcoverartarchive.org",
+            "archive.org:443",
+            "archive.org:8443",
+            "x@archive.org",
+            "archive.org@evil.example",
+            "x@127.0.0.1",
+            "evil.example%2F.archive.org",
+            "evil.example%23.archive.org",
+            "evil.example\\.archive.org",
+            "localhost",
+            "127.0.0.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "[::1]",
+            "1.1.1.1",
+        ] {
+            assert!(ia_upstream_url(&format!("{host}/x.jpg"), None, false).is_err(), "{host}");
+        }
     }
 
     #[test]
-    fn guard_vets_the_host_the_parsed_url_dials() {
-        let guard = |host: &str| {
-            ia_upstream_url("https", &format!("/_ia/{host}/x.jpg"), None)
-                .and_then(|url| guard_ia_url(&url, host))
+    fn insecure_seam_only_opens_local_hosts() {
+        let url = |rest| ia_upstream_url(rest, None, true).map(|u| u.to_string());
+        assert_eq!(url("127.0.0.1:99/x.jpg").as_deref(), Ok("http://127.0.0.1:99/x.jpg"));
+        assert_eq!(url("archive.org/x.jpg").as_deref(), Ok("https://archive.org/x.jpg"));
+        assert_eq!(url("example.com/x.jpg"), Err("host not allowlisted"));
+    }
+
+    #[test]
+    fn only_well_formed_image_types_pass() {
+        for ct in ["image/jpeg", "IMAGE/PNG", "image/jpeg; charset=UTF-8", "image/svg+xml"] {
+            assert_eq!(ia_content_type(Some(ct)), ct);
+            assert!(!is_markup(Some(ct)), "{ct}");
+        }
+        for ct in ["application/json", "text/plain", "imagex/y", "image/", "image/png, x/y"] {
+            assert_eq!(ia_content_type(Some(ct)), "application/octet-stream", "{ct}");
+            assert!(!is_markup(Some(ct)), "{ct}");
+        }
+        assert_eq!(ia_content_type(None), "application/octet-stream");
+        for ct in ["text/html", "Text/HTML; charset=utf-8", "application/xhtml+xml", "text/xml"] {
+            assert!(is_markup(Some(ct)), "{ct}");
+        }
+    }
+
+    fn app_state(cache_dir: &std::path::Path) -> Arc<AppState> {
+        use clap::Parser;
+
+        let dir = cache_dir.to_str().unwrap();
+        let args = ["shirabe", "--database-url", "postgres://x@127.0.0.1:1/x"];
+        let args = args.into_iter().chain(["--coverart-cache-dir", dir, "--coverart-insecure-ia"]);
+        let config = crate::config::Cli::try_parse_from(args).unwrap().config;
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(&config.database_url).unwrap();
+        let pools = crate::db::Pools {
+            musicbrainz: pool,
+            shirabe: None,
+            imdb: None,
+            tmdb: None,
+            tvdb: None,
+            fanart: None,
         };
-        let verdicts: Vec<_> = [
-            "x@127.0.0.1",
-            "x@10.96.0.1",
-            "x@archive.org",
-            "2130706433",
-            "127.1",
-            "0x7f.0.0.1",
-            "0x7f.1",
-            "10.1",
-            "169.254.169.254",
-        ]
-        .into_iter()
-        .map(|host| (host, guard(host)))
-        .collect();
-        let expected = |host: &str| {
-            if host.contains('@') { Err("userinfo not allowed") } else { Err("non-public address") }
-        };
-        let wrong: Vec<_> = verdicts.iter().filter(|(host, got)| *got != expected(host)).collect();
-        assert!(wrong.is_empty(), "{wrong:?}");
-        assert_eq!(guard("16843009"), Err("host differs from the requested segment"));
+        let tvdb_tokens = crate::sources::tvdb::TokenStore::new();
+        let registry = crate::sources::Registry::with_defaults(
+            pools.clone(),
+            config.clone(),
+            tvdb_tokens.clone(),
+        );
+        let coverart = CoverArtState::new(&config);
+        let search_cache = AppState::search_cache_for(&config);
+        Arc::new(AppState { pools, config, registry, tvdb_tokens, coverart, search_cache })
+    }
+
+    async fn get_ia(state: &Arc<AppState>, uri: &str) -> (StatusCode, HeaderValue, Vec<u8>) {
+        use tower::ServiceExt;
+
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = crate::build_router(state.clone()).oneshot(req).await.unwrap();
+        let (status, ct) = (resp.status(), resp.headers()[CONTENT_TYPE].clone());
+        assert_eq!(resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(resp.headers()[CONTENT_SECURITY_POLICY], "default-src 'none'; sandbox", "{uri}");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, ct, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn entries_cached_before_the_rules_do_not_bypass_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let ca = &state.coverart;
+        let evil = b"<script>1</script>";
+
+        cache_put(ca, "/_ia/evil.example/x.jpg", 200, Some("image/jpeg"), evil).await;
+        for uri in ["/_ia/evil.example/x.jpg", "/coverart/_ia/evil.example/x.jpg"] {
+            let (status, _, body) = get_ia(&state, uri).await;
+            assert_eq!((status, body.as_slice()), (StatusCode::FORBIDDEN, &b"forbidden host"[..]));
+        }
+
+        // Nothing listens on port 1, so a skipped entry shows up as a failed refetch.
+        for ct in ["text/html", "application/xhtml+xml"] {
+            cache_put(ca, "/_ia/127.0.0.1:1/x.html", 200, Some(ct), evil).await;
+            let (status, _, body) = get_ia(&state, "/_ia/127.0.0.1:1/x.html").await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::BAD_GATEWAY, &b"upstream error"[..])
+            );
+        }
+
+        cache_put(ca, "/_ia/127.0.0.1:1/gone.jpg", 404, Some("text/html"), evil).await;
+        let (status, ct, body) = get_ia(&state, "/_ia/127.0.0.1:1/gone.jpg").await;
+        assert_eq!(
+            (status, ct.to_str().unwrap()),
+            (StatusCode::NOT_FOUND, "text/plain; charset=utf-8")
+        );
+        assert_eq!(body, b"upstream body is not an image");
+
+        cache_put(ca, "/_ia/127.0.0.1:1/a.svg", 200, Some("image/svg+xml"), b"<svg/>").await;
+        let (status, ct, body) = get_ia(&state, "/_ia/127.0.0.1:1/a.svg").await;
+        assert_eq!((status, ct.to_str().unwrap()), (StatusCode::OK, "image/svg+xml"));
+        assert_eq!(body, b"<svg/>");
     }
 
     #[tokio::test]
