@@ -276,7 +276,7 @@ pub struct Config {
 
     /// Test-only escape hatch for the `/_ia` byte layer: allow private/loopback
     /// hosts and fetch over plain http, so a local mock upstream is reachable.
-    /// MUST stay off in any real deployment (disables the SSRF guard).
+    /// MUST stay off in any real deployment (opens the proxy to private hosts).
     #[arg(long, env = "SHIRABE_COVERART_INSECURE_IA", default_value_t = false, hide = true)]
     pub coverart_insecure_ia: bool,
 }

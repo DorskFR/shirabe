@@ -88,5 +88,5 @@ count. Request query strings and API keys are never recorded.
 
 Hidden from `--help`; never set them in a real deployment. `TMDB_API_BASE`,
 `TVDB_API_BASE` and `FANART_API_BASE` point a facade at a mock upstream, and
-`SHIRABE_COVERART_INSECURE_IA` disables the `/_ia` SSRF guard so a local mock
-is reachable.
+`SHIRABE_COVERART_INSECURE_IA` opens `/_ia` to private and loopback hosts over
+plain HTTP so a local mock is reachable.
