@@ -94,13 +94,19 @@ fn is_statement_timeout(e: &sqlx::Error) -> bool {
 }
 
 /// Trigram fuzzy fallback for a search whose FTS primary matched nothing,
-/// capped at [`SessionKnobs::fuzzy_timeout_ms`].
+/// capped at [`SessionKnobs::fuzzy_timeout_ms`]. Skipped when `has_trigrams` says that
+/// `text`, in the form `query` compares, has no trigrams to match.
 #[tracing::instrument(skip_all, fields(search.timed_out = tracing::field::Empty), err(level = "info"))]
 async fn fetch_fuzzy(
+    text: &str,
+    has_trigrams: &'static str,
     query: sqlx::query::Query<'_, Postgres, PgArguments>,
     conn: &mut PgConnection,
     knobs: SessionKnobs<'_>,
 ) -> Result<BoundedRows, sqlx::Error> {
+    if !sqlx::query_scalar(has_trigrams).bind(text).fetch_one(&mut *conn).await? {
+        return Ok(BoundedRows { rows: Vec::new(), timed_out: false });
+    }
     set_statement_timeout(conn, knobs.fuzzy_timeout_ms()).await?;
     let rows = fetch_bounded(query, conn).await;
     set_statement_timeout(conn, knobs.statement_timeout_ms).await?;
@@ -130,6 +136,8 @@ async fn resolve_artist_credits(
             .execute(&mut *conn)
             .await?;
         let fuzzy = fetch_fuzzy(
+            artist,
+            queries::HAS_TRIGRAMS,
             sqlx::query(queries::RESOLVE_ARTIST_CREDITS_FUZZY).bind(artist),
             conn,
             knobs,
@@ -492,6 +500,8 @@ pub async fn search_artists(
     };
     if rows.is_empty() && past_end.is_none() {
         BoundedRows { rows, timed_out } = fetch_fuzzy(
+            name,
+            queries::HAS_TRIGRAMS,
             sqlx::query(queries::SEARCH_ARTISTS_FUZZY).bind(name).bind(limit).bind(offset),
             &mut conn,
             knobs,
@@ -723,7 +733,10 @@ pub async fn search_releases(
             }
             if found.rows.is_empty() && past_end.is_none() {
                 let fuzzy = scoped(queries::SEARCH_RELEASES_BY_ARTIST_FUZZY, limit, offset);
-                found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
+                found.replace_with(
+                    fetch_fuzzy(title, queries::HAS_TRIGRAMS_UNACCENTED, fuzzy, &mut conn, knobs)
+                        .await?,
+                );
             }
         }
         found
@@ -746,7 +759,9 @@ pub async fn search_releases(
         }
         if found.rows.is_empty() && past_end.is_none() {
             let fuzzy = page(queries::SEARCH_RELEASES_FUZZY, limit, offset);
-            found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
+            found.replace_with(
+                fetch_fuzzy(title, queries::HAS_TRIGRAMS, fuzzy, &mut conn, knobs).await?,
+            );
         }
         found
     };
@@ -1195,7 +1210,10 @@ pub async fn search_recordings(
             }
             if found.rows.is_empty() && past_end.is_none() {
                 let fuzzy = scoped(queries::SEARCH_RECORDINGS_BY_ARTIST_FUZZY, limit, offset);
-                found.replace_with(fetch_fuzzy(fuzzy, &mut conn, knobs).await?);
+                found.replace_with(
+                    fetch_fuzzy(title, queries::HAS_TRIGRAMS_UNACCENTED, fuzzy, &mut conn, knobs)
+                        .await?,
+                );
             }
         }
         found

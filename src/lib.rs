@@ -25,12 +25,14 @@ pub mod telemetry;
 use std::sync::Arc;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn;
 use axum::routing::get;
 use sqlx::PgPool;
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::Config;
 use crate::db::Pools;
@@ -38,6 +40,9 @@ use crate::facades::coverart::CoverArtState;
 use crate::search_cache::SearchCache;
 use crate::sources::Registry;
 use crate::sources::tvdb::TokenStore;
+
+/// How long a stopping server waits for open requests.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Shared application state handed to every handler.
 pub struct AppState {
@@ -107,6 +112,7 @@ pub async fn serve(
     registry: Registry,
     tvdb_tokens: TokenStore,
 ) -> anyhow::Result<()> {
+    let stop = stop_signal()?;
     let bind = config.bind.clone();
     tracing::info!(bind = %bind, "starting shirabe");
     let coverart = CoverArtState::new(&config);
@@ -117,8 +123,35 @@ pub async fn serve(
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(addr = %bind, "listening");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            stop.await;
+            tracing::info!("stopping: finishing open requests");
+            let _ = stopping.send(());
+        });
+    let drained = async {
+        let _ = stopped.await;
+        tokio::time::sleep(DRAIN_LIMIT).await;
+    };
+    tokio::select! {
+        result = server => result?,
+        () = drained => tracing::warn!(?DRAIN_LIMIT, "stopping with requests still open"),
+    }
     Ok(())
+}
+
+/// Resolves on SIGTERM or SIGINT. Without a handler the kernel drops both for process 1 of a
+/// container, which is then killed at the end of its grace period.
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+    })
 }
 
 /// MusicBrainz ws/2 routes, mounted both natively and under the `/musicbrainz`

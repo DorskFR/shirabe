@@ -7,7 +7,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{
     ABSENT_MBID, ARTIST_MBID, RECORDING_MBID, RELEASE_GROUP_MBID, RELEASE_MBID, get, mb_fixture_db,
-    state_with_db,
+    mb_fixture_db_ctype_c, state_with_db,
 };
 use shirabe::repo;
 use shirabe::search::SessionKnobs;
@@ -416,4 +416,77 @@ async fn a_page_past_the_end_is_empty_and_keeps_the_total() {
     let (_, second) = get(&st, &format!("{fuzzy}&limit=1&offset=1")).await;
     assert_eq!(second["count"], 2, "a search that began in fuzzy pages on in fuzzy");
     assert_ne!(first["releases"][0]["id"], second["releases"][0]["id"]);
+}
+
+const KNOBS: SessionKnobs<'_> = SessionKnobs { work_mem: "64MB", statement_timeout_ms: 5000 };
+const JAPANESE: &str = "クリスマス・ソング～女性ボーカル編～";
+const CHINESE: &str = "百城千校少儿原创作品";
+const MIXED: &str = "百城 live";
+
+/// A pool on the C-type fixture with a Japanese, a Chinese and a mixed title.
+async fn cjk_pool() -> sqlx::PgPool {
+    let pool = shirabe::db::connect(&mb_fixture_db_ctype_c().await, 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO musicbrainz.release (id, gid, name, artist_credit, release_group, status, comment)
+         SELECT 100 + n, gen_random_uuid(), title, 1, 1, 1, ''
+         FROM unnest($1::text[]) WITH ORDINALITY AS t(title, n)",
+    )
+    .bind([JAPANESE, CHINESE, MIXED].map(ToString::to_string).to_vec())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+/// The titles found, and whether a step timed out.
+async fn releases(
+    pool: &sqlx::PgPool,
+    title: &str,
+    artist: Option<&str>,
+    threshold: f64,
+) -> (Vec<String>, bool) {
+    let filters = repo::ReleaseFilters { artist, ..Default::default() };
+    let page = repo::search_releases(pool, title, filters, 25, 0, threshold, KNOBS).await.unwrap();
+    (page.items.into_iter().map(|r| r.title).collect(), page.timed_out)
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn cjk_titles_are_found_by_whole_words_and_mixed_ones_by_trigrams() {
+    let pool = cjk_pool().await;
+    let found = |title: &str| (vec![title.to_string()], false);
+    assert_eq!(releases(&pool, JAPANESE, None, 0.3).await, found(JAPANESE));
+    assert_eq!(releases(&pool, "クリスマス・ソング", None, 0.3).await, found(JAPANESE));
+    assert_eq!(releases(&pool, CHINESE, None, 0.3).await, found(CHINESE));
+    assert_eq!(releases(&pool, CHINESE, Some("Seaside Radio"), 0.3).await, found(CHINESE));
+    assert_eq!(releases(&pool, "百城 liv", None, 0.3).await, found(MIXED));
+}
+
+/// At a cutoff of 0 every row a trigram search looks at matches, so rows mean that it ran.
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_text_without_trigrams_skips_the_trigram_search() {
+    let pool = cjk_pool().await;
+    let nothing = (Vec::<String>::new(), false);
+    assert!(!releases(&pool, "Harbor", None, 0.0).await.0.is_empty(), "a cutoff of 0 tells");
+
+    let artist = Some("Seaside Radio");
+    for absent in ["存在しない曲", "不存在的专辑", "…"] {
+        assert_eq!(releases(&pool, absent, None, 0.0).await, nothing, "release {absent}");
+        assert_eq!(releases(&pool, absent, artist, 0.0).await, nothing, "artist's {absent}");
+        let page = repo::search_artists(&pool, absent, 25, 0, 0.0, KNOBS).await.unwrap();
+        assert_eq!((page.count, page.timed_out), (0, false), "artist {absent}");
+        let page = repo::search_recordings(&pool, absent, artist, 25, 0, 0.0, KNOBS).await.unwrap();
+        assert_eq!((page.count, page.timed_out), (0, false), "recording {absent}");
+    }
+}
+
+/// Within an artist the unaccented text is compared, and there full-width letters are ASCII.
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_full_width_typo_is_still_found_within_an_artist() {
+    let pool = cjk_pool().await;
+    let (titles, _) =
+        releases(&pool, "ＨＡＲＢＯＵＲ ＬＩＧＨＴ", Some("Seaside Radio"), 0.3).await;
+    assert_eq!(titles, ["Harbour Lights", "Harbour Lights"]);
 }

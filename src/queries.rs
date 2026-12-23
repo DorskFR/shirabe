@@ -212,6 +212,14 @@ pub const SEARCH_RELEASES_FUZZY: &str = r"
         LIMIT $4 OFFSET $7
         ";
 
+// Whether a trigram search for the text ($1) can match at all. A database of character type C
+// builds trigrams from ASCII letters and digits only, so a Japanese title has none there: the
+// search would read the whole index, hardly notice its timeout, and match nothing.
+pub const HAS_TRIGRAMS: &str = "SELECT show_trgm($1) <> '{}'";
+
+// HAS_TRIGRAMS for the searches that compare unaccented text, where 'ＬＩＶＥ' reads 'LIVE'.
+pub const HAS_TRIGRAMS_UNACCENTED: &str = "SELECT show_trgm(musicbrainz.f_unaccent($1)) <> '{}'";
+
 // The artist credits an artist-qualified search is scoped to: the 20 most
 // similar to the artist ($1) among its full-text matches.
 pub const RESOLVE_ARTIST_CREDITS: &str = r"
@@ -881,6 +889,24 @@ pub fn catalog() -> Vec<QuerySpec> {
                 p("limit", BigInt, "25"),
                 p("offset", BigInt, "0"),
             ],
+        },
+        QuerySpec {
+            id: "has_trigrams",
+            title: "Can a trigram search for this text match",
+            endpoint: "GET /ws/2/artist|release|recording (before a fallback)",
+            db: TargetDb::Musicbrainz,
+            trigram: false,
+            sql: HAS_TRIGRAMS,
+            params: vec![p("text", Text, "björk")],
+        },
+        QuerySpec {
+            id: "has_trigrams_unaccented",
+            title: "Can a trigram search for this unaccented text match",
+            endpoint: "GET /ws/2/release|recording (artist:, before a fallback)",
+            db: TargetDb::Musicbrainz,
+            trigram: false,
+            sql: HAS_TRIGRAMS_UNACCENTED,
+            params: vec![p("text", Text, "björk")],
         },
         QuerySpec {
             id: "resolve_artist_credits",
