@@ -44,6 +44,9 @@ consumer applications that only need a few ws/2 endpoints.
   (wiremock upstreams). DB-gated `#[ignore]` (`make test-integration`, seeds
   `tests/fixtures/musicbrainz.sql` into throwaway DBs): `mb_api.rs`,
   `sql_catalog.rs`, the MB tier of `contract.rs`.
+- `deploy/Dockerfile` — the image, built with cargo-auditable so `make image/scan`
+  (trivy; `make scan/lock` for the lockfile) sees the crates. A release scans
+  before it pushes.
 - `docs/shirabe-api-contract.md` — the consumer-facing API contract.
 
 ## Rules

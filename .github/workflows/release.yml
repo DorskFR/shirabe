@@ -21,8 +21,13 @@ jobs:
   # Auth uses the built-in GITHUB_TOKEN (no extra secrets needed).
   image:
     runs-on: ubuntu-latest
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         id: ver
@@ -38,8 +43,46 @@ jobs:
         id: img
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
+      - name: Install trivy
+        run: |
+          cd "$RUNNER_TEMP"
+          tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfLO --retry 3 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tarball"
+          echo "$TRIVY_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" trivy
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Fetch the vulnerability database
+        run: |
+          for attempt in 1 2 3 4; do
+            trivy image --download-db-only && exit 0
+            [ "$attempt" -lt 4 ] && sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: Scan Cargo.lock
+        run: make scan/lock
+
       - uses: docker/setup-buildx-action@v4
 
+      # linux/amd64 only — single-arch deploy; rust-via-QEMU arm64 is too slow
+      # to justify here.
+      - name: Build shirabe image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.img.outputs.name }}:${{ steps.ver.outputs.version }}
+
+      - name: Scan the image
+        env:
+          IMAGE: ${{ steps.img.outputs.name }}
+          IMAGE_VERSION: ${{ steps.ver.outputs.version }}
+        run: make image/scan
+
+      # After the scans: trivy is third-party code and must not see the push token.
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -47,13 +90,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # linux/amd64 only — single-arch deploy; rust-via-QEMU arm64 is too slow
-      # to justify here.
-      - name: Build + push shirabe image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.img.outputs.name }}:${{ steps.ver.outputs.version }}
+      - name: Push the scanned image
+        env:
+          IMAGE: ${{ steps.img.outputs.name }}
+          IMAGE_VERSION: ${{ steps.ver.outputs.version }}
+        run: make image/push
