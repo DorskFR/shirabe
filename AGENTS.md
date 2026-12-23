@@ -27,10 +27,12 @@ consumer applications that only need a few ws/2 endpoints.
 - `src/repo.rs` — read-only sqlx runtime queries against the `musicbrainz` schema.
 - `src/search.rs` — local-first search + ranking over the writable index DBs,
   session knobs (`statement_timeout`, `work_mem`).
-- `src/handlers.rs` — the ws/2 routes (artist/release/recording/release-group
-  search + lookups) and health.
-- `src/facades/` — native-shape provider facades: `tmdb.rs` (`/3`), `tvdb.rs`
-  (`/v4`), `fanart.rs` (`/v3`), `coverart.rs` (`/release`, `/release-group`, `/_ia`).
+- `src/handlers.rs` — the ws/2 router (artist/release/recording/release-group
+  search + lookups) and health; `src/service.rs` — its rules and search cache use.
+- `src/facades/` — native-shape provider facades: `tmdb/` (`/3`), `tvdb/` (`/v4`),
+  `fanart/` (`/v3`), `lrclib/` (`/lrclib`), each split into `mod.rs` (router),
+  `service.rs` (rules) and `resource.rs` (SQL); `coverart.rs` (`/release`,
+  `/release-group`, `/_ia`) has no SQL.
 - `src/sources/` — the `Source` trait + `Registry`, one ingest source per
   provider (`musicbrainz`, `imdb` + `imdb_index`, `tmdb`, `tvdb`, `fanart`).
 - `src/images.rs` — artwork URL rewriting through `caache` / `/_ia`.
@@ -53,6 +55,7 @@ consumer applications that only need a few ws/2 endpoints.
 
 - The JSON contract is defined by the consumer's MusicBrainz ws/2 parsing
   structs. Match the MusicBrainz hyphenated-key shapes exactly.
+- Layers: only routers see axum types and status codes, only `repo.rs` and `resource.rs` hold SQL.
 - Read-only DB: only `SELECT`. Never write to the mirror.
 - Use sqlx **runtime** queries (`sqlx::query`), not compile-time macros — the
   build must not need a live DB.

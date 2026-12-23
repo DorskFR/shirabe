@@ -18,6 +18,7 @@ pub mod rate_limit;
 pub mod repo;
 pub mod search;
 pub mod search_cache;
+pub mod service;
 pub mod sources;
 pub mod telemetry;
 

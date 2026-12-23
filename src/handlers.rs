@@ -1,6 +1,5 @@
 //! axum handlers implementing the MusicBrainz ws/2 subset the consumer uses.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use axum::Json;
@@ -10,19 +9,12 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::Span;
 use tracing::field::Empty;
-use uuid::Uuid;
 
-use crate::error::{ApiError, ApiQuery, ApiResult, traced};
-use crate::models::{
-    ArtistSearchResponse, RecordingSearchResponse, ReleaseGroupBrowseResponse,
-    ReleaseSearchResponse,
-};
-use crate::repo::SearchPage;
-use crate::search::SessionKnobs;
-use crate::search_cache::{Computed, SearchKey};
-use crate::{AppState, query, repo};
+use crate::error::{ApiQuery, ApiResult, traced};
+use crate::models::ReleaseGroupBrowseResponse;
+use crate::service::Search;
+use crate::{AppState, service};
 
 /// Common query string for the search endpoints.
 #[derive(Debug, Deserialize)]
@@ -50,45 +42,20 @@ pub struct BrowseParams {
     pub inc: Option<String>,
 }
 
-/// Serialise a search response the same way `axum::Json` does, so cached and
-/// fresh bodies are byte-identical.
-fn json_bytes<T: Serialize>(value: &T) -> Bytes {
-    Bytes::from(serde_json::to_vec(value).expect("search response serializes"))
+impl From<SearchParams> for Search {
+    fn from(params: SearchParams) -> Self {
+        let SearchParams { query, limit, offset, fmt, inc: _ } = params;
+        Self { query: query.unwrap_or_default(), limit, offset, fmt }
+    }
+}
+
+/// Through a `Value`, which sorts the keys of a record.
+fn record_json<T: Serialize>(record: T) -> Json<Value> {
+    Json(serde_json::to_value(record).expect("record serializes"))
 }
 
 fn json_response(body: Bytes) -> Response {
     ([(CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-/// Run a search through the response cache: serve a fresh hit, otherwise
-/// execute `search` once for every concurrent identical request. `search`
-/// returns the response and whether it timed out; a timed-out one is served
-/// but not stored, so a retry reaches the database again.
-async fn cached_search<F, Fut, T>(
-    state: &AppState,
-    key: SearchKey,
-    search: F,
-) -> ApiResult<Response>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ApiResult<(T, bool)>>,
-    T: Serialize,
-{
-    let body = state
-        .search_cache
-        .get_or_compute(key, || async {
-            let (response, timed_out) = search().await?;
-            Ok::<_, ApiError>(Computed { body: json_bytes(&response), cacheable: !timed_out })
-        })
-        .await?;
-    Ok(json_response(body))
-}
-
-/// Record the resolved paging of a search on the handler span.
-fn record_paging(span: &Span, query: &str, limit: i64, offset: i64) {
-    span.record("search.query", query);
-    span.record("search.limit", limit);
-    span.record("search.offset", offset);
 }
 
 /// `GET /ws/2/artist`
@@ -108,37 +75,7 @@ pub async fn search_artist(
     State(state): State<Arc<AppState>>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> ApiResult<Response> {
-    let span = Span::current();
-    traced(
-        async {
-            let raw = params.query.unwrap_or_default();
-            let parsed = query::parse(&raw);
-            // Artist endpoint: the name is the bare query (or an explicit artist:field).
-            let name = parsed
-                .bare
-                .or(parsed.artist)
-                .ok_or_else(|| ApiError::BadRequest("missing query".into()))?;
-            let limit = state.config.resolve_limit(params.limit);
-            let offset = resolve_offset(params.offset);
-            record_paging(&span, &raw, limit, offset);
-            let key = SearchKey::new("artist", &raw, limit, offset, params.fmt.as_deref());
-            cached_search(&state, key, || async {
-                let SearchPage { count, items: artists, timed_out } = repo::search_artists(
-                    state.pool(),
-                    &name,
-                    limit,
-                    offset,
-                    state.config.similarity_threshold,
-                    SessionKnobs::from_config(&state.config),
-                )
-                .await?;
-                span.record("result.count", count);
-                Ok((ArtistSearchResponse { count, offset, artists }, timed_out))
-            })
-            .await
-        }
-        .await,
-    )
+    traced(service::search_artists(&state, params.into()).await.map(json_response))
 }
 
 /// `GET /ws/2/release`
@@ -159,61 +96,7 @@ pub async fn search_release(
     State(state): State<Arc<AppState>>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> ApiResult<Response> {
-    let span = Span::current();
-    traced(
-        async {
-            let raw = params.query.unwrap_or_default();
-            let parsed = query::parse(&raw);
-            let limit = state.config.resolve_limit(params.limit);
-            let offset = resolve_offset(params.offset);
-            record_paging(&span, &raw, limit, offset);
-            let key = SearchKey::new("release", &raw, limit, offset, params.fmt.as_deref());
-            if let Some(arid) = parsed.arid.as_deref() {
-                let gid = parse_mbid(arid)?;
-                span.record("search.browse_arid", tracing::field::display(gid));
-                return cached_search(&state, key, || async {
-                    let (count, releases) = repo::browse_releases_by_artist(
-                        state.pool(),
-                        gid,
-                        parsed.primary_type.as_deref(),
-                        parsed.status.as_deref(),
-                        limit,
-                        offset,
-                    )
-                    .await?;
-                    span.record("result.count", count);
-                    Ok((ReleaseSearchResponse { count, offset, releases }, false))
-                })
-                .await;
-            }
-            let title = parsed
-                .release
-                .clone()
-                .or_else(|| parsed.bare.clone())
-                .ok_or_else(|| ApiError::BadRequest("missing release title".into()))?;
-            cached_search(&state, key, || async {
-                let SearchPage { count, items: releases, timed_out } = repo::search_releases(
-                    state.pool(),
-                    &title,
-                    repo::ReleaseFilters {
-                        artist: parsed.artist.as_deref(),
-                        year: parsed.date_year.as_deref(),
-                        primary_type: parsed.primary_type.as_deref(),
-                        status: parsed.status.as_deref(),
-                    },
-                    limit,
-                    offset,
-                    state.config.similarity_threshold,
-                    SessionKnobs::from_config(&state.config),
-                )
-                .await?;
-                span.record("result.count", count);
-                Ok((ReleaseSearchResponse { count, offset, releases }, timed_out))
-            })
-            .await
-        }
-        .await,
-    )
+    traced(service::search_releases(&state, params.into()).await.map(json_response))
 }
 
 /// `GET /ws/2/recording`
@@ -233,65 +116,7 @@ pub async fn search_recording(
     State(state): State<Arc<AppState>>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> ApiResult<Response> {
-    let span = Span::current();
-    traced(
-        async {
-            let raw = params.query.unwrap_or_default();
-            let parsed = query::parse(&raw);
-            let title = parsed
-                .recording
-                .clone()
-                .or_else(|| parsed.bare.clone())
-                .ok_or_else(|| ApiError::BadRequest("missing recording title".into()))?;
-            let limit = state.config.resolve_limit(params.limit);
-            let offset = resolve_offset(params.offset);
-            record_paging(&span, &raw, limit, offset);
-            let key = SearchKey::new("recording", &raw, limit, offset, params.fmt.as_deref());
-            cached_search(&state, key, || async {
-                let SearchPage { count, items: recordings, timed_out } = repo::search_recordings(
-                    state.pool(),
-                    &title,
-                    parsed.artist.as_deref(),
-                    limit,
-                    offset,
-                    state.config.similarity_threshold,
-                    SessionKnobs::from_config(&state.config),
-                )
-                .await?;
-                span.record("result.count", count);
-                Ok((RecordingSearchResponse { count, offset, recordings }, timed_out))
-            })
-            .await
-        }
-        .await,
-    )
-}
-
-fn resolve_offset(offset: Option<i64>) -> i64 {
-    offset.unwrap_or(0).max(0)
-}
-
-/// Parse a path MBID, mapping malformed UUIDs to 400.
-fn parse_mbid(raw: &str) -> ApiResult<Uuid> {
-    Uuid::parse_str(raw).map_err(|_| ApiError::BadRequest(format!("invalid mbid: {raw}")))
-}
-
-/// True when an `inc=` param (space/`+`-separated list) contains the given token.
-fn inc_has(inc: Option<&str>, token: &str) -> bool {
-    inc.is_some_and(|s| s.split([' ', '+']).any(|t| t == token))
-}
-
-fn artist_includes(inc: Option<&str>) -> repo::ArtistIncludes {
-    repo::ArtistIncludes {
-        url_rels: inc_has(inc, "url-rels"),
-        genres: inc_has(inc, "genres"),
-        tags: inc_has(inc, "tags"),
-        annotation: inc_has(inc, "annotation"),
-    }
-}
-
-fn release_group_includes(inc: Option<&str>) -> repo::ReleaseGroupIncludes {
-    repo::ReleaseGroupIncludes { genres: inc_has(inc, "genres"), tags: inc_has(inc, "tags") }
+    traced(service::search_recordings(&state, params.into()).await.map(json_response))
 }
 
 /// `GET /ws/2/artist/{mbid}`
@@ -310,16 +135,7 @@ pub async fn lookup_artist(
     Path(mbid): Path<String>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> ApiResult<Json<Value>> {
-    traced(
-        async {
-            let gid = parse_mbid(&mbid)?;
-            let inc = artist_includes(params.inc.as_deref());
-            let artist =
-                repo::lookup_artist(state.pool(), gid, inc).await?.ok_or(ApiError::NotFound)?;
-            Ok(Json(serde_json::to_value(artist).expect("artist serializes")))
-        }
-        .await,
-    )
+    traced(service::artist(&state, &mbid, params.inc.as_deref()).await.map(record_json))
 }
 
 /// `GET /ws/2/release/{mbid}`
@@ -336,15 +152,7 @@ pub async fn lookup_release(
     State(state): State<Arc<AppState>>,
     Path(mbid): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    traced(
-        async {
-            let gid = parse_mbid(&mbid)?;
-            let release =
-                repo::lookup_release(state.pool(), gid).await?.ok_or(ApiError::NotFound)?;
-            Ok(Json(serde_json::to_value(release).expect("release serializes")))
-        }
-        .await,
-    )
+    traced(service::release(&state, &mbid).await.map(record_json))
 }
 
 /// `GET /ws/2/recording/{mbid}`
@@ -361,15 +169,7 @@ pub async fn lookup_recording(
     State(state): State<Arc<AppState>>,
     Path(mbid): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    traced(
-        async {
-            let gid = parse_mbid(&mbid)?;
-            let recording =
-                repo::lookup_recording(state.pool(), gid).await?.ok_or(ApiError::NotFound)?;
-            Ok(Json(serde_json::to_value(recording).expect("recording serializes")))
-        }
-        .await,
-    )
+    traced(service::recording(&state, &mbid).await.map(record_json))
 }
 
 /// `GET /ws/2/release-group?artist={mbid}`
@@ -389,29 +189,8 @@ pub async fn browse_release_group(
     State(state): State<Arc<AppState>>,
     ApiQuery(params): ApiQuery<BrowseParams>,
 ) -> ApiResult<Json<ReleaseGroupBrowseResponse>> {
-    let span = Span::current();
-    traced(
-        async {
-            let artist = params
-                .artist
-                .as_deref()
-                .ok_or_else(|| ApiError::BadRequest("missing artist".into()))?;
-            let gid = parse_mbid(artist)?;
-            let limit = state.config.resolve_limit(params.limit);
-            let offset = resolve_offset(params.offset);
-            span.record("search.limit", limit);
-            span.record("search.offset", offset);
-            let (total, release_groups) =
-                repo::browse_release_groups(state.pool(), gid, limit, offset).await?;
-            span.record("result.count", total);
-            Ok(Json(ReleaseGroupBrowseResponse {
-                release_group_count: total,
-                release_group_offset: offset,
-                release_groups,
-            }))
-        }
-        .await,
-    )
+    let BrowseParams { artist, limit, offset, .. } = params;
+    traced(service::release_groups_of(&state, artist.as_deref(), limit, offset).await.map(Json))
 }
 
 /// `GET /ws/2/release-group/{mbid}`
@@ -430,17 +209,7 @@ pub async fn lookup_release_group(
     Path(mbid): Path<String>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> ApiResult<Json<Value>> {
-    traced(
-        async {
-            let gid = parse_mbid(&mbid)?;
-            let inc = release_group_includes(params.inc.as_deref());
-            let group = repo::lookup_release_group(state.pool(), gid, inc)
-                .await?
-                .ok_or(ApiError::NotFound)?;
-            Ok(Json(serde_json::to_value(group).expect("release group serializes")))
-        }
-        .await,
-    )
+    traced(service::release_group(&state, &mbid, params.inc.as_deref()).await.map(record_json))
 }
 
 /// `GET /health`, `GET /healthz` and `GET /ws/2` ping.
@@ -449,7 +218,7 @@ pub async fn lookup_release_group(
     fields(otel.status_code = Empty, otel.status_description = Empty)
 )]
 pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    traced(repo::ping(state.pool()).await.map_err(ApiError::from))?;
+    traced(service::ping(&state).await)?;
     Ok(Json(json!({ "status": "ok" })))
 }
 
@@ -470,60 +239,4 @@ pub async fn health_sources(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::sources::SourcesHealthReport> {
     Json(state.registry.health_report().await)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{artist_includes, inc_has, release_group_includes, resolve_offset};
-
-    #[test]
-    fn resolve_offset_defaults_and_clamps() {
-        assert_eq!(resolve_offset(None), 0);
-        assert_eq!(resolve_offset(Some(0)), 0);
-        assert_eq!(resolve_offset(Some(50)), 50);
-        assert_eq!(resolve_offset(Some(-1)), 0);
-        assert_eq!(resolve_offset(Some(i64::MIN)), 0);
-    }
-
-    #[test]
-    fn inc_has_matches_tokens() {
-        assert!(inc_has(Some("url-rels"), "url-rels"));
-        assert!(inc_has(Some("aliases+url-rels"), "url-rels"));
-        assert!(inc_has(Some("aliases url-rels"), "url-rels"));
-        assert!(!inc_has(Some("url-rels-extra"), "url-rels"));
-        assert!(!inc_has(Some("aliases"), "url-rels"));
-        assert!(!inc_has(None, "url-rels"));
-    }
-
-    #[test]
-    fn artist_includes_requires_each_token() {
-        let inc = artist_includes(Some("genres+tags+url-rels+annotation"));
-        assert!(inc.url_rels && inc.genres && inc.tags && inc.annotation);
-
-        let inc = artist_includes(Some("genres"));
-        assert!(inc.genres);
-        assert!(!inc.url_rels && !inc.tags && !inc.annotation);
-
-        let inc = artist_includes(Some("aliases"));
-        assert!(!inc.url_rels && !inc.genres && !inc.tags && !inc.annotation);
-
-        let inc = artist_includes(None);
-        assert!(!inc.url_rels && !inc.genres && !inc.tags && !inc.annotation);
-    }
-
-    #[test]
-    fn release_group_includes_requires_each_token() {
-        let inc = release_group_includes(Some("genres+tags"));
-        assert!(inc.genres && inc.tags);
-
-        let inc = release_group_includes(Some("artist-credits+releases+genres"));
-        assert!(inc.genres);
-        assert!(!inc.tags);
-
-        let inc = release_group_includes(Some("artist-credits+releases"));
-        assert!(!inc.genres && !inc.tags);
-
-        let inc = release_group_includes(None);
-        assert!(!inc.genres && !inc.tags);
-    }
 }

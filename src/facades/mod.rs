@@ -30,6 +30,10 @@
 //! server-side key (TVDB additionally mints its own bearer token from the project
 //! key + optional PIN). The full contract is documented in
 //! `docs/shirabe-api-contract.md`.
+//!
+//! A provider is split by layer: `mod.rs` is the router (HTTP in and out, the provider's error
+//! shape), `service.rs` the rules (cache first, merging, what to ask upstream), `resource.rs`
+//! the SQL. Only the router sees axum types. [`coverart`] has no SQL and is one file.
 
 pub mod coverart;
 pub mod fanart;
@@ -37,3 +41,15 @@ pub mod lrclib;
 pub mod tmdb;
 pub mod tvdb;
 mod upstream;
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+
+/// Answers 429 in the provider's own error shape, with the upstream's `Retry-After`.
+fn rate_limited(mut response: Response, retry_after: Option<&str>) -> Response {
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    if let Some(value) = retry_after.and_then(|value| HeaderValue::from_str(value).ok()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
