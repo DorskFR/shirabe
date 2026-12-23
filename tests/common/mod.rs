@@ -117,10 +117,14 @@ fn with_db_name(url: &str, name: &str) -> String {
 }
 
 pub async fn create_test_db(prefix: &str) -> String {
+    create_test_db_with(prefix, "").await
+}
+
+async fn create_test_db_with(prefix: &str, options: &str) -> String {
     let admin = admin_url();
     let name = format!("shirabe_it_{prefix}_{}", uuid::Uuid::new_v4().simple());
     let pool = connect(&admin, 1).await.expect("connect DATABASE_URL_TEST");
-    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
+    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{name}" {options}"#)))
         .execute(&pool)
         .await
         .expect("create db");
@@ -130,7 +134,17 @@ pub async fn create_test_db(prefix: &str) -> String {
 
 /// A fresh database carrying the musicbrainz-schema fixture subset + seed rows.
 pub async fn mb_fixture_db() -> String {
-    let url = create_test_db("mb").await;
+    seed_mb(create_test_db("mb").await).await
+}
+
+/// [`mb_fixture_db`] with the character type of the live mirror, where only ASCII letters and
+/// digits make trigrams.
+pub async fn mb_fixture_db_ctype_c() -> String {
+    let options = "TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'";
+    seed_mb(create_test_db_with("mb_c", options).await).await
+}
+
+async fn seed_mb(url: String) -> String {
     let pool = connect(&url, 1).await.unwrap();
     sqlx::raw_sql(include_str!("../fixtures/musicbrainz.sql"))
         .execute(&pool)
