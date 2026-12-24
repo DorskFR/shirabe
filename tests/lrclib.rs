@@ -155,6 +155,20 @@ async fn breaking_dump_server(most: usize) -> String {
     base
 }
 
+async fn set_tries(library: &str, dump: &str, tries: i32) {
+    let pool = shirabe::db::connect(library, 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO lrclib_dump (name, tries) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET tries = $2",
+    )
+    .bind(dump)
+    .bind(tries)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
 async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
@@ -200,22 +214,10 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
         &own,
     ];
     let st = state(&args);
-    let pool = shirabe::db::connect(&library, 1).await.unwrap();
-    let tries = async |tries: i32| {
-        sqlx::query(
-            "INSERT INTO lrclib_dump (name, tries) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET tries = $2",
-        )
-        .bind(dump)
-        .bind(tries)
-        .execute(&pool)
-        .await
-        .unwrap();
-    };
-    tries(3).await;
+    set_tries(&library, dump, 3).await;
     let given_up = st.registry.run_refresh("lrclib").await.unwrap();
     assert!(given_up.summary.contains("failed 3 times"), "{}", given_up.summary);
-    tries(2).await;
+    set_tries(&library, dump, 2).await;
     let report = st.registry.run_refresh("lrclib").await.unwrap();
     assert!(report.ok, "{}", report.summary);
     assert_eq!(report.detail["tracks"], 9);
@@ -247,6 +249,7 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     assert_eq!(ids("track_name=nightcall&artist_name=kavinsky").await, [1, 3]);
     assert_eq!(ids("q=nightcall").await, [1, 3, 2]);
 
+    let pool = shirabe::db::connect(&library, 1).await.unwrap();
     sqlx::query(
         "INSERT INTO lrclib_track SELECT 1000 + g, 2, 1, 'Love', 'The Beatles', 'Take ' || g
          FROM generate_series(1, 250) g",
