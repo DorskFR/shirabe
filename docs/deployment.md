@@ -25,12 +25,12 @@ replicated data and can be dropped without consequence.
 ## Writable per-provider databases
 
 The provider facades and ingest sources use their own writable databases
-(`shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`), each optional. Bootstrap them
+(`shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`, `lrclib`), each optional. Bootstrap them
 with the embedded migrations:
 
 ```sh
 shirabe migrate all      # every DB whose URL is configured
-shirabe migrate tmdb     # or one: shirabe | imdb | tmdb | tvdb | fanart
+shirabe migrate tmdb     # or one: shirabe | imdb | tmdb | tvdb | fanart | lrclib
 ```
 
 The SQL ships inside the binary, so nothing beyond the image is needed. The
@@ -41,7 +41,11 @@ storage model is described in
 
 `shirabe sync <source>` runs one source's refresh and exits; schedule it as a
 cron job. Source ids are listed by `GET /health/sources` (`musicbrainz`,
-`imdb`, `imdb-fts`, `imdb-trgm`, `tmdb`, `tvdb`, `fanart`).
+`imdb`, `imdb-fts`, `imdb-trgm`, `tmdb`, `tvdb`, `fanart`, `lrclib`).
+
+`shirabe sync lrclib` looks for a newer LRCLIB dump and ends at once when there is none, so a
+nightly run is fine. A new one, about once a month, downloads some 35 GB that are read in passing
+and never stored; only new lyrics are written.
 
 ## Container
 

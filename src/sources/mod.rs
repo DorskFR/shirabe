@@ -14,7 +14,9 @@
 pub mod fanart;
 pub mod imdb;
 pub mod imdb_index;
+pub mod lrclib;
 pub mod musicbrainz;
+mod sqlite_stream;
 pub mod tmdb;
 pub mod tvdb;
 
@@ -172,6 +174,7 @@ impl Registry {
         let tmdb_pool = pools.tmdb.clone();
         let tvdb_pool = pools.tvdb.clone();
         let fanart_pool = pools.fanart.clone();
+        let lrclib_pool = pools.lrclib.clone();
         let mut registry = Self { pools, sources: BTreeMap::new() };
         registry.register(Arc::new(musicbrainz::MusicBrainzSource::new(mb_pool)));
         registry.register(Arc::new(imdb::ImdbSource::new(imdb_pool.clone())));
@@ -184,6 +187,7 @@ impl Registry {
             imdb_index::IndexSet::Trgm,
         )));
         registry.register(Arc::new(tmdb::TmdbSource::new(tmdb_pool)));
+        registry.register(Arc::new(lrclib::LrclibSource::new(lrclib_pool, config.clone())));
         registry.register(Arc::new(fanart::FanartSource::new(fanart_pool, config.clone())));
         registry.register(Arc::new(tvdb::TvdbSource::new(tvdb_pool, tvdb_tokens, config)));
         registry
@@ -543,6 +547,7 @@ mod tests {
             tmdb: None,
             tvdb: None,
             fanart: None,
+            lrclib: None,
         };
         let mut registry = Registry { pools, sources: BTreeMap::new() };
         registry.register(Arc::new(FakeSource));

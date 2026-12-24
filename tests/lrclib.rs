@@ -124,3 +124,168 @@ async fn a_track_is_asked_once_and_kept_a_miss_is_asked_again_after_a_week() {
     assert_eq!(get(&st, miss).await.0, StatusCode::NOT_FOUND);
     pool.close().await;
 }
+
+const DUMP: &[u8] = include_bytes!("fixtures/lrclib.sqlite3.gz");
+
+/// Serves the dump over connections that each break after `most` bytes.
+async fn breaking_dump_server(most: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let size = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..size]).to_lowercase();
+            let from: usize = request
+                .split_once("range: bytes=")
+                .map_or(0, |(_, rest)| rest.split_once('-').unwrap().0.parse().unwrap());
+            let status = if from == 0 { "200 OK" } else { "206 Partial Content" };
+            let left = &DUMP[from..];
+            let head = format!(
+                "HTTP/1.1 {status}\r\netag: \"a\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                left.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&left[..left.len().min(most)]).await.unwrap();
+            socket.shutdown().await.ok();
+        }
+    });
+    base
+}
+
+async fn set_tries(library: &str, dump: &str, tries: i32) {
+    let pool = shirabe::db::connect(library, 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO lrclib_dump (name, tries) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET tries = $2",
+    )
+    .bind(dump)
+    .bind(tries)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
+    let server = MockServer::start().await;
+    let dump = "lrclib-db-dump-classic-20261212T131152Z.sqlite3.gz";
+    Mock::given(path("/dumps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "objects": [{ "key": dump, "size": DUMP.len(), "uploaded": "2026-12-12T19:39:27Z" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/get/8"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 8, "lyricsfile": "timed" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/get"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(not_found()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/get/9"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(not_found()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let library = provider_db("lrclib").await;
+    let own = provider_db("shirabe").await;
+    let index = format!("{}/dumps", server.uri());
+    let base = breaking_dump_server(4000).await;
+    let args = [
+        "--lrclib-api-base",
+        &server.uri(),
+        "--lrclib-dump-index",
+        &index,
+        "--lrclib-dump-base",
+        &base,
+        "--lrclib-database-url",
+        &library,
+        "--shirabe-database-url",
+        &own,
+    ];
+    let st = state(&args);
+    set_tries(&library, dump, 3).await;
+    let given_up = st.registry.run_refresh("lrclib").await.unwrap();
+    assert!(given_up.summary.contains("failed 3 times"), "{}", given_up.summary);
+    set_tries(&library, dump, 2).await;
+    let report = st.registry.run_refresh("lrclib").await.unwrap();
+    assert!(report.ok, "{}", report.summary);
+    assert_eq!(report.detail["tracks"], 9);
+    assert_eq!(report.detail["new_lyrics"], 9);
+    let again = st.registry.run_refresh("lrclib").await.unwrap();
+    assert!(again.summary.contains("still the newest"), "{}", again.summary);
+
+    let id = async |query: &str| get(&st, &format!("/lrclib/api/{query}")).await.1["id"].clone();
+    assert_eq!(id("get?track_name=NIGHTCALL&artist_name=kavinsky&duration=260").await, 1);
+    assert_eq!(id("get?track_name=Deja%20vu&artist_name=Beyonce%20feat%20Jay%20Z").await, 6);
+    assert_eq!(id("get?track_name=%3F&artist_name=Outkast&album_name=stankonia").await, 7);
+    assert_eq!(id("get?track_name=Nightcall&artist_name=Kavinsky&duration=261").await, json!(null));
+    assert_eq!(id("get/9").await, json!(null), "a track without lyrics is asked upstream");
+
+    let (_, song) = get(&st, "/lrclib/api/get?track_name=%E5%A4%9C%E3%81%AB%E9%A7%86%E3%81%91%E3%82%8B&artist_name=yoasobi").await;
+    let plain = song["plainLyrics"].as_str().unwrap();
+    assert_eq!(plain.lines().count(), 400);
+    assert!(plain.ends_with("夜に駆ける line 399"));
+    assert!(song["syncedLyrics"].as_str().unwrap().ends_with("[00:39.00] 夜に駆ける line 399"));
+    let quiet = get(&st, "/lrclib/api/get/10").await.1;
+    assert_eq!((&quiet["instrumental"], &quiet["plainLyrics"]), (&json!(true), &json!(null)));
+    let timed = "get?track_name=word%20by%20word&artist_name=tab%5Cslash";
+    assert_eq!(get(&st, &format!("/lrclib/api/{timed}")).await.1["lyricsfile"], "timed");
+
+    let ids = async |query: &str| -> Vec<i64> {
+        let found = get(&st, &format!("/lrclib/api/search?{query}")).await.1;
+        found.as_array().unwrap().iter().map(|record| record["id"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(ids("track_name=nightcall&artist_name=kavinsky").await, [1, 3]);
+    assert_eq!(ids("q=nightcall").await, [1, 3, 2]);
+
+    let pool = shirabe::db::connect(&library, 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO lrclib_track SELECT 1000 + g, 2, 1, 'Love', 'The Beatles', 'Take ' || g
+         FROM generate_series(1, 250) g",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": 77 }])))
+        .expect(2)
+        .mount(&server)
+        .await;
+    assert_eq!(ids("q=love").await, [77], "too many matches to know the best");
+    assert_eq!(ids("track_name=love&artist_name=beatles").await, [77]);
+    let exact = ids("track_name=love&artist_name=the%20beatles").await;
+    assert_eq!(exact.len(), 20);
+    assert_eq!(
+        ids("q=%E7%B1%B3%E6%B4%A5%E7%8E%84%E5%B8%AB%20%E3%81%8C%E3%82%89%E3%81%8F%E3%81%9F").await,
+        [5]
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_or_hanging_library_does_not_hold_up_the_answer() {
+    let server = MockServer::start().await;
+    Mock::given(path("/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(record()))
+        .mount(&server)
+        .await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hanging = format!("postgres://a:a@{}/lrclib", silent.local_addr().unwrap());
+    let stopped = "postgres://a:a@127.0.0.1:1/lrclib".to_string();
+    for library in [hanging, stopped] {
+        let st = state(&["--lrclib-api-base", &server.uri(), "--lrclib-database-url", &library]);
+        let started = std::time::Instant::now();
+        assert_eq!(get(&st, NIGHTCALL).await, (StatusCode::OK, record()));
+        assert!(started.elapsed().as_millis() < 1800, "{:?}", started.elapsed());
+    }
+}

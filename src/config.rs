@@ -26,10 +26,10 @@ pub enum Command {
     /// schema-bootstrap the dedicated per-provider databases in-cluster (they come
     /// up empty and there is no external migration runner). Idempotent.
     ///
-    /// `db` is one of `shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`, or `all` (every DB
+    /// `db` is one of `shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`, `lrclib`, or `all` (every DB
     /// whose URL is configured). The read-only `musicbrainz` mirror is NOT migrated here.
     Migrate {
-        /// Database to migrate: `shirabe` | `imdb` | `tmdb` | `tvdb` | `fanart` | `all`.
+        /// Database to migrate: `shirabe` | `imdb` | `tmdb` | `tvdb` | `fanart` | `lrclib` | `all`.
         db: String,
     },
 }
@@ -70,6 +70,11 @@ pub struct Config {
     /// fanart.tv facade needs it.
     #[arg(long, env = "FANART_DATABASE_URL")]
     pub fanart_database_url: Option<String>,
+
+    /// Postgres connection string for the writable `lrclib` database, the local copy of LRCLIB.
+    /// Optional; without it every lyrics request goes to lrclib.net.
+    #[arg(long, env = "LRCLIB_DATABASE_URL")]
+    pub lrclib_database_url: Option<String>,
 
     /// Address:port to bind the HTTP server to.
     #[arg(long, env = "SHIRABE_BIND", default_value = "0.0.0.0:8800")]
@@ -277,6 +282,22 @@ pub struct Config {
     /// Upstream LRCLIB API base. Override only for tests against a mock upstream.
     #[arg(long, env = "LRCLIB_API_BASE", default_value = "https://lrclib.net/api", hide = true)]
     pub lrclib_api_base: String,
+
+    /// List of LRCLIB's database dumps, and where they are. Override only for tests.
+    #[arg(
+        long,
+        env = "LRCLIB_DUMP_INDEX",
+        default_value = "https://lrclib-db-dumps.bu3nnyut4y9jfkdg.workers.dev",
+        hide = true
+    )]
+    pub lrclib_dump_index: String,
+    #[arg(
+        long,
+        env = "LRCLIB_DUMP_BASE",
+        default_value = "https://db-dumps.lrclib.net",
+        hide = true
+    )]
+    pub lrclib_dump_base: String,
 
     /// Test-only escape hatch for the `/_ia` byte layer: allow private/loopback
     /// hosts and fetch over plain http, so a local mock upstream is reachable.

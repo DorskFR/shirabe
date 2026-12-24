@@ -17,6 +17,7 @@ if it is unset.
 | `TMDB_DATABASE_URL` | unset | Writable `tmdb` cache/index DB (`tmdb_cache` + `tmdb_id_index`) |
 | `TVDB_DATABASE_URL` | unset | Writable `tvdb` cache DB (`tvdb_cache`) |
 | `FANART_DATABASE_URL` | unset | Writable `fanart` cache DB (`fanart_cache`) |
+| `LRCLIB_DATABASE_URL` | unset | Writable `lrclib` DB: the local copy of LRCLIB (about 60 GB, Postgres 17 or later); unset means lyrics come from lrclib.net |
 
 ## HTTP server and search
 
@@ -87,6 +88,7 @@ count. Request query strings and API keys are never recorded.
 ## Test-only variables
 
 Hidden from `--help`; never set them in a real deployment. `TMDB_API_BASE`,
-`TVDB_API_BASE`, `FANART_API_BASE` and `LRCLIB_API_BASE` point a facade at a mock upstream, and
+`TVDB_API_BASE`, `FANART_API_BASE` and `LRCLIB_API_BASE` point a facade at a mock upstream,
+`LRCLIB_DUMP_INDEX` and `LRCLIB_DUMP_BASE` do the same for LRCLIB's dumps, and
 `SHIRABE_COVERART_INSECURE_IA` opens `/_ia` to private and loopback hosts over
 plain HTTP so a local mock is reachable.

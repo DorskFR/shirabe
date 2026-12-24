@@ -1,4 +1,5 @@
-//! LRCLIB rules: cache first, one upstream call per question, and none during a rate limit.
+//! LRCLIB rules: the local copy first, then the cache, one upstream call per question, and none
+//! during a rate limit.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::library::{self, Question};
 use super::resource::{self, Cached};
 use crate::AppState;
 use crate::facades::upstream::{UpstreamError, read_json};
@@ -13,6 +15,7 @@ use crate::telemetry::client::TracedSend;
 
 /// Longer requests are answered but not remembered.
 const MAX_KEY_LEN: usize = 1000;
+const LIBRARY_LIMIT: Duration = Duration::from_secs(1);
 const MAX_HOLD: Duration = Duration::from_secs(3600);
 
 pub type Params = Vec<(String, String)>;
@@ -90,8 +93,77 @@ fn answer_from(cached: Cached) -> Result<Value, UpstreamError> {
     }
 }
 
+fn question(params: &[(String, String)]) -> Question<'_> {
+    let get = |name: &str| params.iter().find(|(key, _)| key == name).map(|(_, v)| v.as_str());
+    Question {
+        words: get("q"),
+        track: get("track_name"),
+        artist: get("artist_name"),
+        album: get("album_name"),
+        duration: get("duration").and_then(|v| v.parse().ok()),
+    }
+}
+
+/// The local copy's answer and whether it is good enough to not ask LRCLIB; `None` when it has nothing, so that LRCLIB is asked.
+async fn from_library(
+    state: &AppState,
+    kind: &str,
+    path: &str,
+    params: &[(String, String)],
+) -> Option<(Value, bool)> {
+    let pool = state.pools.lrclib.as_ref()?;
+    // PostgreSQL text can't hold a NUL.
+    if params.iter().any(|(_, value)| value.contains('\0')) {
+        return None;
+    }
+    let asked = question(params);
+    let answer = match kind {
+        "id" => {
+            let id = path.strip_prefix("get/")?.parse().ok()?;
+            library::by_id(pool, id).await.map(|found| found.map(|record| (record, true)))
+        }
+        "get" => library::by_signature(pool, &asked)
+            .await
+            .map(|found| found.map(|record| (record, true))),
+        "search" if asked.words.or(asked.track).is_some() => library::search(pool, &asked)
+            .await
+            .map(|(found, best)| (!found.is_empty()).then_some((Value::Array(found), best))),
+        _ => return None,
+    };
+    answer.inspect_err(|e| tracing::warn!(error = %e, kind, "lrclib library read failed")).ok()?
+}
+
+#[tracing::instrument(skip_all, fields(lrclib.kind = kind, lrclib.local = tracing::field::Empty))]
+pub async fn lyrics(
+    state: &AppState,
+    traffic: &Traffic,
+    kind: &str,
+    path: &str,
+    params: Params,
+) -> Result<Value, UpstreamError> {
+    // Also covers waiting for a connection: a stopped database must not hold up the answer.
+    let local = tokio::time::timeout(LIBRARY_LIMIT, from_library(state, kind, path, &params))
+        .await
+        .unwrap_or_default();
+    tracing::Span::current().record("lrclib.local", local.is_some());
+    let Some((record, best)) = local else {
+        return cached_fetch(state, traffic, kind, path, params).await;
+    };
+    if !best {
+        return cached_fetch(state, traffic, kind, path, params).await.or(Ok(record));
+    }
+    // The timing of single words is only in the Lyricsfile, which the local copy leaves out.
+    if record["hasWordSync"] == true {
+        let path = format!("get/{}", record["id"]);
+        if let Ok(full) = cached_fetch(state, traffic, "id", &path, Vec::new()).await {
+            return Ok(full);
+        }
+    }
+    Ok(record)
+}
+
 #[tracing::instrument(skip_all, fields(lrclib.kind = kind, cache.hit = tracing::field::Empty))]
-pub async fn cached_fetch(
+async fn cached_fetch(
     state: &AppState,
     traffic: &Traffic,
     kind: &str,

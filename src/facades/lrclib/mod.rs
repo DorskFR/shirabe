@@ -1,9 +1,11 @@
 //! LRCLIB facade: `https://lrclib.net/api/*` under `/lrclib/api/*`, with the upstream's JSON.
 //!
-//! Cache-first over the `shirabe` database. A lyrics record is kept for good. A search result and a
+//! The local copy (`LRCLIB_DATABASE_URL`) answers first. What it doesn't have is asked upstream,
+//! cache-first over the `shirabe` database: a lyrics record is kept for good, a search result and a
 //! "no such track" are asked again after a week, because LRCLIB adds missing tracks over time.
-//! Without a database every request goes upstream. The write endpoints are not served.
+//! `v2/search` always takes the upstream way. The write endpoints are not served.
 
+mod library;
 mod resource;
 mod service;
 
@@ -70,7 +72,7 @@ async fn lyrics(
     path: &str,
     params: Params,
 ) -> Response {
-    service::cached_fetch(state, traffic, kind, path, params)
+    service::lyrics(state, traffic, kind, path, params)
         .await
         .map_or_else(failure, |payload| Json(payload).into_response())
 }

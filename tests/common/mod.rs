@@ -45,6 +45,7 @@ pub fn state_with_db(musicbrainz_url: &str, extra_args: &[&str]) -> Arc<AppState
         tmdb: lazy(&config.tmdb_database_url),
         tvdb: lazy(&config.tvdb_database_url),
         fanart: lazy(&config.fanart_database_url),
+        lrclib: lazy(&config.lrclib_database_url),
     };
     let tvdb_tokens = TokenStore::new();
     let registry = Registry::with_defaults(pools.clone(), config.clone(), tvdb_tokens.clone());
@@ -154,7 +155,7 @@ async fn seed_mb(url: String) -> String {
     url
 }
 
-/// A fresh provider database (`shirabe`|`imdb`|`tmdb`|`tvdb`|`fanart`) with the
+/// A fresh provider database (`shirabe`|`imdb`|`tmdb`|`tvdb`|`fanart`|`lrclib`) with the
 /// repo's real embedded migrations applied via `shirabe migrate <db>`.
 pub async fn provider_db(kind: &str) -> String {
     let url = create_test_db(kind).await;

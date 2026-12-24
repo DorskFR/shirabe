@@ -37,6 +37,8 @@ const TMDB_SQL: &[&str] = &[
 const TVDB_SQL: &[&str] = &[include_str!("../migrations/tvdb/0001_tvdb_tables.sql")];
 /// Embedded migration SQL for the `fanart` cache DB.
 const FANART_SQL: &[&str] = &[include_str!("../migrations/fanart/0001_fanart_tables.sql")];
+/// Embedded migration SQL for the local copy of LRCLIB.
+const LRCLIB_SQL: &[&str] = &[include_str!("../migrations/lrclib/0001_lrclib_library.sql")];
 /// Embedded migration SQL for the `musicbrainz` mirror (the pg_trgm GIN + FTS
 /// index layer shirabe adds on top of the replicated MB schema). Applied against
 /// `DATABASE_URL`. Idempotent (`CREATE INDEX IF NOT EXISTS`), so on a mirror that
@@ -47,12 +49,12 @@ const MUSICBRAINZ_SQL: &[&str] = &[
     include_str!("../migrations/0003_search_fts.sql"),
 ];
 
-/// The four writable databases that `shirabe migrate all` bootstraps, in apply
+/// The writable databases that `shirabe migrate all` bootstraps, in apply
 /// order. `musicbrainz` is deliberately NOT in this set: its migrations are plain
 /// (non-CONCURRENTLY) `CREATE INDEX`, so it is migrated only when named explicitly
 /// (`shirabe migrate musicbrainz`) — never implicitly on every deploy, so a heavy
 /// index build can't lock the live mirror unexpectedly.
-const MIGRATABLE: &[&str] = &["shirabe", "imdb", "tmdb", "tvdb", "fanart"];
+const MIGRATABLE: &[&str] = &["shirabe", "imdb", "tmdb", "tvdb", "fanart", "lrclib"];
 
 /// Resolve a db id to its embedded migration SQL files (in apply order). Every
 /// file is idempotent DDL, so all files are (re)applied on each run — a fresh DB
@@ -66,6 +68,7 @@ fn embedded_sql(db: &str) -> Option<&'static [&'static str]> {
         "tmdb" => Some(TMDB_SQL),
         "tvdb" => Some(TVDB_SQL),
         "fanart" => Some(FANART_SQL),
+        "lrclib" => Some(LRCLIB_SQL),
         "musicbrainz" => Some(MUSICBRAINZ_SQL),
         _ => None,
     }
@@ -81,6 +84,7 @@ fn db_url<'a>(config: &'a Config, db: &str) -> Option<&'a str> {
         "tmdb" => config.tmdb_database_url.as_deref(),
         "tvdb" => config.tvdb_database_url.as_deref(),
         "fanart" => config.fanart_database_url.as_deref(),
+        "lrclib" => config.lrclib_database_url.as_deref(),
         "musicbrainz" => Some(&config.database_url),
         _ => None,
     }

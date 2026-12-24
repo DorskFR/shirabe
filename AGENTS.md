@@ -30,17 +30,18 @@ consumer applications that only need a few ws/2 endpoints.
 - `src/handlers.rs` — the ws/2 router (artist/release/recording/release-group
   search + lookups) and health; `src/service.rs` — its rules and search cache use.
 - `src/facades/` — native-shape provider facades: `tmdb/` (`/3`), `tvdb/` (`/v4`),
-  `fanart/` (`/v3`), `lrclib/` (`/lrclib`), each split into `mod.rs` (router),
+  `fanart/` (`/v3`), `lrclib/` (`/lrclib`, the local copy's SQL in `library.rs`), each split into `mod.rs` (router),
   `service.rs` (rules) and `resource.rs` (SQL); `coverart.rs` (`/release`,
   `/release-group`, `/_ia`) has no SQL.
 - `src/sources/` — the `Source` trait + `Registry`, one ingest source per
-  provider (`musicbrainz`, `imdb` + `imdb_index`, `tmdb`, `tvdb`, `fanart`).
+  provider (`musicbrainz`, `imdb` + `imdb_index`, `tmdb`, `tvdb`, `fanart`, `lrclib`);
+  `sqlite_stream.rs` reads a SQLite file's rows in passing, for LRCLIB's dump.
 - `src/images.rs` — artwork URL rewriting through `caache` / `/_ia`.
 - `src/migrate.rs` — `shirabe migrate <db>`: embedded, idempotent migrations for
   the writable DBs.
 - `src/debug_ui.rs` — token-guarded SQL query explorer at `/debug/queries`.
 - `migrations/` — `0001..` pg_trgm/index migrations layered on the MB mirror,
-  plus one directory per writable DB (`shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`).
+  plus one directory per writable DB (`shirabe`, `imdb`, `tmdb`, `tvdb`, `fanart`, `lrclib`).
 - `tests/` — integration tests over `tests/common/mod.rs` helpers. DB-free
   (`cargo test`): `routes.rs`, `facades.rs`, `coverart.rs`, most of `contract.rs`
   (wiremock upstreams). DB-gated `#[ignore]` (`make test-integration`, seeds
@@ -55,7 +56,7 @@ consumer applications that only need a few ws/2 endpoints.
 
 - The JSON contract is defined by the consumer's MusicBrainz ws/2 parsing
   structs. Match the MusicBrainz hyphenated-key shapes exactly.
-- Layers: only routers see axum types and status codes, only `repo.rs` and `resource.rs` hold SQL.
+- Layers: only routers see axum types and status codes, only `repo.rs`, `resource.rs` and `library.rs` hold SQL.
 - Read-only DB: only `SELECT`. Never write to the mirror.
 - Use sqlx **runtime** queries (`sqlx::query`), not compile-time macros — the
   build must not need a live DB.

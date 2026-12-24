@@ -37,6 +37,7 @@ async fn fts_rebuild_swaps_in_a_complete_table_and_keeps_the_old_one_on_failure(
             tmdb: None,
             tvdb: None,
             fanart: None,
+            lrclib: None,
         },
     };
     let source = ImdbIndexSource::new(Some(pool.clone()), IndexSet::Fts);

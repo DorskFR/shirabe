@@ -16,7 +16,7 @@ provider's version-native prefix, on **one host** (e.g. in-cluster
 | `/v4`    | TheTVDB           | api4.thetvdb.com **v4**       | cache-first facade (`tvdb_cache`, live fallback) |
 | `/3`     | TMDB              | api.themoviedb.org **v3**     | cache-first facade (`tmdb_cache` + local index, live fallback) |
 | `/v3`    | fanart.tv         | webservice.fanart.tv **v3**   | cache-first facade (`fanart_cache`, live fallback) |
-| `/lrclib/api` | LRCLIB          | lrclib.net `/api` (`get`, `get/{id}`, `search`, `v2/search`) | permanent cache in the `shirabe` DB, live fallback; searches and misses are asked again after 7 days |
+| `/lrclib/api` | LRCLIB          | lrclib.net `/api` (`get`, `get/{id}`, `search`, `v2/search`) | the local copy (`lrclib` DB) first, without `lyricsfile`; then a permanent cache in the `shirabe` DB and live, where searches and misses are asked again after 7 days; `v2/search` and word-timed tracks go live |
 | `/release`, `/release-group`, `/_ia` | Cover Art Archive | coverartarchive.org + archive.org bytes | redirect proxy + on-disk byte cache |
 
 Because each facade emits the *native* upstream JSON, a consumer adopts Shirabe
@@ -302,6 +302,7 @@ multiple schemas:
 | `tmdb`        | `TMDB_DATABASE_URL`    | writable  | `tmdb_cache` + `tmdb_id_index` |
 | `tvdb`        | `TVDB_DATABASE_URL`    | writable  | `tvdb_cache` |
 | `fanart`      | `FANART_DATABASE_URL`  | writable  | `fanart_cache` |
+| `lrclib`      | `LRCLIB_DATABASE_URL`  | writable  | the local copy of LRCLIB: `lrclib_track`, `lrclib_lyrics`, `lrclib_dump` |
 
 Only the writable databases are ever written; `musicbrainz` stays strictly
 read-only. The API pod boots with only `DATABASE_URL` set; the writable URLs are
@@ -311,7 +312,7 @@ local-first search (`tmdb_id_index` + IMDb akas) is assembled per-pool in Rust
 and merged — the databases cannot be SQL-joined.
 
 Migrations are per-database. The writable DBs are bootstrapped in-cluster by
-`shirabe migrate <db>` (`shirabe` | `imdb` | `tmdb` | `tvdb` | `fanart` | `all`;
+`shirabe migrate <db>` (`shirabe` | `imdb` | `tmdb` | `tvdb` | `fanart` | `lrclib` | `all`;
 the SQL is embedded in the binary via `include_str!`). The read-only
 `musicbrainz` mirror migrations (`migrations/000*.sql`) are applied to the
 mirror out of band and are NOT part of `shirabe migrate`:
@@ -322,6 +323,7 @@ mirror out of band and are NOT part of `shirabe migrate`:
 - `migrations/tmdb/*.sql` → the `tmdb` database (`shirabe migrate tmdb`).
 - `migrations/tvdb/*.sql` → the `tvdb` database (`shirabe migrate tvdb`).
 - `migrations/fanart/*.sql` → the `fanart` database (`shirabe migrate fanart`).
+- `migrations/lrclib/*.sql` → the `lrclib` database (`shirabe migrate lrclib`).
 
 `shirabe migrate all` applies every writable DB whose URL is configured (absent
 ones are skipped). All migrations are forward-only and idempotent
@@ -345,7 +347,7 @@ database itself scopes them.
 
 - **DB topology (one database per provider):** separate databases — the
   read-only `musicbrainz` mirror plus writable `shirabe`, `imdb`, `tmdb`,
-  `tvdb`, and `fanart` databases — not one shared DB with schemas.
+  `tvdb`, `fanart`, and `lrclib` databases — not one shared DB with schemas.
 - **Facade strictness:** implement the subset downstream consumers parse today;
   pass extra upstream fields through from cached payloads where cheap.
 - **One host, native prefixes** (`/ws/2`, `/v4`, `/3`, `/v3`, CAA at the root) —

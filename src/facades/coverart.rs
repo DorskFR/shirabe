@@ -1108,6 +1108,7 @@ mod tests {
             tmdb: None,
             tvdb: None,
             fanart: None,
+            lrclib: None,
         };
         let tvdb_tokens = crate::sources::tvdb::TokenStore::new();
         let registry = crate::sources::Registry::with_defaults(
