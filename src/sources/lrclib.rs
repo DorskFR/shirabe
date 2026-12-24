@@ -361,12 +361,12 @@ async fn load_tracks(
 ) -> anyhow::Result<Option<Batch>> {
     let mut tx = conn.begin().await?;
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS lrclib_track_new; CREATE TABLE lrclib_track_new (LIKE lrclib_track)
+        "DROP TABLE IF EXISTS lrclib_track_load; CREATE TABLE lrclib_track_load (LIKE lrclib_track)
              WITH (autovacuum_enabled = false)",
     )
     .execute(&mut *tx)
     .await?;
-    let mut copy = tx.copy_in_raw("COPY lrclib_track_new FROM STDIN (FREEZE)").await?;
+    let mut copy = tx.copy_in_raw("COPY lrclib_track_load FROM STDIN (FREEZE)").await?;
     let next = loop {
         match batches.recv().await {
             Some(Batch::Tracks(lines)) => {
@@ -386,8 +386,20 @@ fn index_sql(definition: &str, name: &str, table: &str) -> String {
     format!("CREATE {}", definition.replace("<name>", name).replace("<table>", table))
 }
 
-/// Indexes the new track list, then puts it in the place of the old one.
+/// Popular songs are there hundreds of times. Next to each other they are read at once; as they
+/// come in the dump, each is one more move of the disk.
+const SORT_TRACKS: &str = "
+    SET work_mem = '256MB';
+    DROP TABLE IF EXISTS lrclib_track_new;
+    CREATE TABLE lrclib_track_new WITH (autovacuum_enabled = false) AS
+        SELECT * FROM lrclib_track_load
+        ORDER BY lrclib_key(artist_name) COLLATE \"C\", lrclib_key(name) COLLATE \"C\", duration;
+    DROP TABLE lrclib_track_load";
+
+/// Sorts and indexes the new track list, then puts it in the place of the old one.
 async fn switch_tracks(conn: &mut PgConnection, dump: &str) -> anyhow::Result<()> {
+    tracing::info!("lrclib: sorting the tracks");
+    sqlx::raw_sql(SORT_TRACKS).execute(&mut *conn).await?;
     for (name, definition) in TRACK_INDEXES {
         tracing::info!(index = name, "lrclib: building index");
         let sql = index_sql(definition, &format!("{name}_new"), "lrclib_track_new");
