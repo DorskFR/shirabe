@@ -1,5 +1,8 @@
 //! Reads from the local copy of LRCLIB (`migrations/lrclib/`).
 
+use std::collections::HashMap;
+
+use futures_util::future::try_join_all;
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -33,14 +36,17 @@ const BY_ID: &str = "
 /// Famous songs are there hundreds of times, and callers choose by length: each length comes once,
 /// the most frequent first.
 const SEARCH: &str = "
-    WITH found AS MATERIALIZED (
-        (SELECT * FROM lrclib_track
-         WHERE $2::text IS NOT NULL AND $3::text IS NOT NULL
-           AND lrclib_signature(name, artist_name) = lrclib_signature($2, $3)
-         LIMIT 4000)
+    WITH copies AS MATERIALIZED (
+        SELECT * FROM lrclib_track
+        WHERE $2::text IS NOT NULL AND $3::text IS NOT NULL
+          AND lrclib_signature(name, artist_name) = lrclib_signature($2, $3)
+        LIMIT 4000
+    ), found AS MATERIALIZED (
+        SELECT * FROM copies
         UNION
         (SELECT * FROM lrclib_track
-         WHERE lrclib_words(name || ' ' || artist_name || ' ' || album_name) @> lrclib_words($1)
+         WHERE (SELECT count(DISTINCT round(duration)) FROM copies) < 10
+           AND lrclib_words(name || ' ' || artist_name || ' ' || album_name) @> lrclib_words($1)
          LIMIT 200)
     ), matching AS MATERIALIZED (
         SELECT found.*, lrclib_key(name) AS title, lrclib_key(artist_name) AS artist
@@ -65,15 +71,15 @@ const SEARCH: &str = "
         ORDER BY exact DESC, copies DESC, letters, id
         LIMIT 20
     )
-    SELECT b.id, b.name, b.artist_name, b.album_name, b.duration,
-           l.instrumental, l.word_sync, l.body,
-           (SELECT count(*) FROM found) >= 200
-           AND ($2::text IS NULL OR $3::text IS NULL OR NOT EXISTS (
-               SELECT FROM found
-               WHERE lrclib_signature(name, artist_name) = lrclib_signature($2, $3)
-           )) AS cut
-    FROM best b JOIN lrclib_lyrics l ON l.id = b.lyrics_id
-    ORDER BY exact DESC, copies DESC, letters, b.id";
+    SELECT id, lyrics_id, name, artist_name, album_name, duration,
+           (SELECT count(*) FROM found) >= 200 AND NOT EXISTS (SELECT FROM copies) AS cut
+    FROM best
+    ORDER BY exact DESC, copies DESC, letters, id";
+
+const LYRICS: &str = "
+    SELECT id, instrumental, word_sync, body FROM lrclib_lyrics WHERE id = ANY($1)";
+/// Each text is two moves of the disk. Asked for side by side, the disks take them side by side.
+const LYRICS_PER_QUERY: usize = 5;
 
 #[derive(Debug, Default)]
 pub struct Question<'a> {
@@ -84,8 +90,8 @@ pub struct Question<'a> {
     pub duration: Option<f64>,
 }
 
-fn record(row: &PgRow) -> anyhow::Result<Value> {
-    let [plain, synced] = unpack(row.try_get("body")?)?;
+fn record(row: &PgRow, lyrics: &PgRow) -> anyhow::Result<Value> {
+    let [plain, synced] = unpack(lyrics.try_get("body")?)?;
     let name: String = row.try_get("name")?;
     Ok(json!({
         "id": row.try_get::<i64, _>("id")?,
@@ -94,8 +100,8 @@ fn record(row: &PgRow) -> anyhow::Result<Value> {
         "artistName": row.try_get::<String, _>("artist_name")?,
         "albumName": row.try_get::<String, _>("album_name")?,
         "duration": row.try_get::<Option<f64>, _>("duration")?,
-        "instrumental": row.try_get::<bool, _>("instrumental")?,
-        "hasWordSync": row.try_get::<bool, _>("word_sync")?,
+        "instrumental": lyrics.try_get::<bool, _>("instrumental")?,
+        "hasWordSync": lyrics.try_get::<bool, _>("word_sync")?,
         "plainLyrics": plain,
         "syncedLyrics": synced,
         "lyricsfile": null,
@@ -110,7 +116,13 @@ async fn session(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::
 
 pub async fn by_id(pool: &PgPool, id: i64) -> anyhow::Result<Option<Value>> {
     let mut tx = session(pool).await?;
-    sqlx::query(BY_ID).bind(id).fetch_optional(&mut *tx).await?.as_ref().map(record).transpose()
+    sqlx::query(BY_ID)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(|row| record(row, row))
+        .transpose()
 }
 
 pub async fn by_signature(pool: &PgPool, asked: &Question<'_>) -> anyhow::Result<Option<Value>> {
@@ -122,7 +134,7 @@ pub async fn by_signature(pool: &PgPool, asked: &Question<'_>) -> anyhow::Result
         .bind(asked.duration)
         .fetch_optional(&mut *tx)
         .await?;
-    row.as_ref().map(record).transpose()
+    row.as_ref().map(|row| record(row, row)).transpose()
 }
 
 /// The records, and whether they are surely the best ones.
@@ -144,6 +156,19 @@ pub async fn search(pool: &PgPool, asked: &Question<'_>) -> anyhow::Result<(Vec<
         .bind(asked.album)
         .fetch_all(&mut *tx)
         .await?;
+    drop(tx);
     let cut = rows.first().is_some_and(|row| row.try_get("cut").unwrap_or(false));
-    Ok((rows.iter().map(record).collect::<anyhow::Result<_>>()?, !cut))
+    let ids = rows.iter().map(|row| row.try_get("lyrics_id")).collect::<Result<Vec<i64>, _>>()?;
+    let queries =
+        ids.chunks(LYRICS_PER_QUERY).map(|ids| sqlx::query(LYRICS).bind(ids).fetch_all(pool));
+    let mut lyrics = HashMap::new();
+    for row in try_join_all(queries).await?.into_iter().flatten() {
+        lyrics.insert(row.try_get::<i64, _>("id")?, row);
+    }
+    let found = rows
+        .iter()
+        .zip(&ids)
+        .filter_map(|(row, id)| Some(record(row, lyrics.get(id)?)))
+        .collect::<anyhow::Result<_>>()?;
+    Ok((found, !cut))
 }
