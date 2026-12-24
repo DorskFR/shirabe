@@ -55,10 +55,22 @@ async fn cache_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
     hit
 }
 
+/// A remembered search. One that found nothing is asked again as soon as a 404: titles get added.
+async fn search_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    let found = cache_get(state, id, kind).await?;
+    if found["data"].as_array().is_some_and(|list| !list.is_empty()) {
+        return Some(found);
+    }
+    cache_read(state, id, kind, miss_ttl(state)).await
+}
+
+fn miss_ttl(state: &AppState) -> i64 {
+    MISS_TTL_SECS.min(state.config.tvdb_cache_ttl_days * 86_400)
+}
+
 /// A remembered 404 for `(id, kind)`, stored under its own kind.
 async fn miss_get(state: &AppState, id: i64, kind: &str) -> Option<UpstreamError> {
-    let ttl = MISS_TTL_SECS.min(state.config.tvdb_cache_ttl_days * 86_400);
-    let body = cache_read(state, id, &miss_kind(kind), ttl).await?;
+    let body = cache_read(state, id, &miss_kind(kind), miss_ttl(state)).await?;
     Some(UpstreamError::NotFound(Some(body).filter(Value::is_object)))
 }
 
@@ -181,7 +193,7 @@ pub async fn search(state: &AppState, raw: &str, search_type: &str) -> Result<Va
     let cache_kind = format!("search_{search_type}");
     let cache_id = stable_cache_id(&query);
 
-    if let Some(cached) = cache_get(state, cache_id, &cache_kind).await {
+    if let Some(cached) = search_get(state, cache_id, &cache_kind).await {
         return Ok(with_images(state, cached));
     }
     if state.config.tvdb_api_key.is_none() {

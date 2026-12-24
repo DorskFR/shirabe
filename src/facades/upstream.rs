@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-/// How long an upstream 404 is remembered.
+/// How long an upstream 404 or a search without results is remembered.
 pub const MISS_TTL_SECS: i64 = 6 * 3600;
 
 #[derive(Debug)]

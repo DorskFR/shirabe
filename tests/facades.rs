@@ -103,7 +103,7 @@ async fn tmdb_search_merges_live_results_into_envelope() {
 }
 
 #[tokio::test]
-async fn tmdb_search_upstream_failure_degrades_to_empty_envelope() {
+async fn tmdb_search_upstream_failure_is_an_error_not_an_empty_answer() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/search/tv"))
@@ -113,9 +113,8 @@ async fn tmdb_search_upstream_failure_degrades_to_empty_envelope() {
 
     let st = state(&["--tmdb-api-key", "test-key", "--tmdb-api-base", &server.uri()]);
     let (status, body) = get(&st, "/3/search/tv?query=zzz").await;
-    assert_eq!(status, StatusCode::OK, "a configured key never surfaces search 5xx");
-    assert_eq!(body["results"], json!([]));
-    assert_eq!(body["total_results"], 0);
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["status_code"], 11);
 }
 
 #[tokio::test]
@@ -430,9 +429,9 @@ async fn tmdb_detail_second_call_is_served_from_cache() {
     pool.close().await;
 }
 
-/// Upstream fails twice, then recovers: both failed rounds must serve `degraded`
-/// and reach upstream, and only the recovered answer may be cached.
-async fn assert_degraded_search_is_not_cached(db: &str, degraded: serde_json::Value) {
+/// Upstream fails twice, then recovers: both failed rounds must reach upstream and say so, and
+/// only the recovered answer may be cached.
+async fn assert_failed_search_is_not_cached(db: &str) {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/search/movie"))
@@ -467,8 +466,8 @@ async fn assert_degraded_search_is_not_cached(db: &str, degraded: serde_json::Va
 
     for round in 1..=2 {
         let (status, body) = get(&st, "/3/search/movie?query=matrix").await;
-        assert_eq!(status, StatusCode::OK, "round {round}");
-        assert_eq!(body["results"], degraded, "round {round}");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "round {round}");
+        assert_eq!(body["results"], json!(null), "round {round}");
         let upstream_calls = server.received_requests().await.unwrap().len();
         assert_eq!(upstream_calls, round, "round {round} must reach upstream");
         assert_eq!(cached_rows().await.unwrap(), 0, "round {round}");
@@ -484,7 +483,7 @@ async fn assert_degraded_search_is_not_cached(db: &str, degraded: serde_json::Va
 
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
-async fn tmdb_search_thin_local_result_is_not_cached_when_upstream_fails() {
+async fn tmdb_search_thin_local_result_is_not_served_when_upstream_fails() {
     let db = provider_db("tmdb").await;
     let pool = shirabe::db::connect(&db, 1).await.unwrap();
     sqlx::query(
@@ -496,22 +495,18 @@ async fn tmdb_search_thin_local_result_is_not_cached_when_upstream_fails() {
     .unwrap();
     pool.close().await;
 
-    let stub = json!([{
-        "id": 603, "title": "The Matrix", "original_title": "The Matrix",
-        "release_date": "", "overview": "", "popularity": 50.0, "adult": false
-    }]);
-    assert_degraded_search_is_not_cached(&db, stub).await;
+    assert_failed_search_is_not_cached(&db).await;
 }
 
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
-async fn tmdb_search_empty_result_is_not_cached_when_index_and_upstream_fail() {
+async fn tmdb_search_is_not_cached_when_index_and_upstream_fail() {
     let db = provider_db("tmdb").await;
     let pool = shirabe::db::connect(&db, 1).await.unwrap();
     sqlx::query("DROP TABLE tmdb_id_index").execute(&pool).await.unwrap();
     pool.close().await;
 
-    assert_degraded_search_is_not_cached(&db, json!([])).await;
+    assert_failed_search_is_not_cached(&db).await;
 }
 
 #[tokio::test]
@@ -627,5 +622,48 @@ async fn a_missing_title_and_an_ignored_section_are_asked_upstream_once() {
         let (status, body) = get(&st, "/3/movie/603?append_to_response=bogus").await;
         assert_eq!(status, StatusCode::OK, "round {round}");
         assert!(body.get("_shirabe_absent_appends").is_none(), "round {round}: {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_search_that_found_nothing_is_asked_again_after_six_hours() {
+    for (provider, search, empty, list) in [
+        ("tmdb", "/3/search/movie?query=new", json!({ "results": [] }), "results"),
+        ("tvdb", "/v4/search?type=series&query=new", json!({ "data": [] }), "data"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "token": "t" } })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let db = provider_db(provider).await;
+        let st = state(&[
+            &format!("--{provider}-api-key"),
+            "test-key",
+            &format!("--{provider}-api-base"),
+            &server.uri(),
+            &format!("--{provider}-database-url"),
+            &db,
+        ]);
+        let pool = shirabe::db::connect(&db, 1).await.unwrap();
+        for hours in [0, 5, 7] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {provider}_cache SET fetched_at = now() - interval '{hours} hours'"
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (status, body) = get(&st, search).await;
+            assert_eq!((status, &body[list]), (StatusCode::OK, &json!([])), "{provider}");
+        }
+        pool.close().await;
     }
 }

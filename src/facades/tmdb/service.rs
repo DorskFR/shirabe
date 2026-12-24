@@ -59,10 +59,22 @@ async fn cache_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
     hit
 }
 
+/// A remembered search. One that found nothing is asked again as soon as a 404: titles get added.
+async fn search_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    let found = cache_get(state, id, kind).await?;
+    if found["results"].as_array().is_some_and(|list| !list.is_empty()) {
+        return Some(found);
+    }
+    cache_read(state, id, kind, miss_ttl(state)).await
+}
+
+fn miss_ttl(state: &AppState) -> i64 {
+    MISS_TTL_SECS.min(state.config.tmdb_cache_ttl_days * 86_400)
+}
+
 /// A remembered 404 for `(id, kind)`, stored under its own kind.
 async fn miss_get(state: &AppState, id: i64, kind: &str) -> Option<UpstreamError> {
-    let ttl = MISS_TTL_SECS.min(state.config.tmdb_cache_ttl_days * 86_400);
-    let body = cache_read(state, id, &miss_kind(kind), ttl).await?;
+    let body = cache_read(state, id, &miss_kind(kind), miss_ttl(state)).await?;
     Some(UpstreamError::NotFound(Some(body).filter(Value::is_object)))
 }
 
@@ -369,7 +381,7 @@ pub async fn search(state: &AppState, kind: &str, raw: &str) -> Result<Value, Fa
     let cache_kind = format!("search_{kind}");
     let cache_id = search_cache_id(&query);
 
-    if let Some(cached) = cache_get(state, cache_id, &cache_kind).await {
+    if let Some(cached) = search_get(state, cache_id, &cache_kind).await {
         return Ok(with_images(state, cached));
     }
 
@@ -411,12 +423,15 @@ pub async fn search(state: &AppState, kind: &str, raw: &str) -> Result<Value, Fa
                     }
                     live_merged = true;
                 }
-                Err(e) => tracing::warn!(error = %e, kind, "tmdb search upstream failed"),
+                // The local index knows neither dates nor display titles: alone it can pass
+                // one unrelated film off as the only match.
+                Err(e) => {
+                    tracing::warn!(error = %e, kind, "tmdb search upstream failed");
+                    return Err(e.into());
+                }
             }
         }
-        // No key (or upstream error): serve whatever the local index produced —
-        // possibly empty — never a panic. If local was also empty, that's the
-        // graceful-degrade path.
+        // No key: serve whatever the local index produced, possibly nothing.
         if payload.get("results").and_then(Value::as_array).is_none_or(Vec::is_empty)
             && state.config.tmdb_api_key.is_none()
             && state.pools.tmdb.as_ref().is_none()
