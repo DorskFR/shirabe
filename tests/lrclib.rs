@@ -262,8 +262,8 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     assert_eq!(ids("q=nightcall").await, [1, 3, 2]);
 
     sqlx::query(
-        "INSERT INTO lrclib_track SELECT 1000 + g, 2, 1, 'Love', 'The Beatles', 'Take ' || g
-         FROM generate_series(1, 250) g",
+        "INSERT INTO lrclib_track SELECT 1000 + g, 2, greatest(g, 200), 'Love', 'The Beatles',
+             'Take ' || g FROM generate_series(1, 250) g",
     )
     .execute(&pool)
     .await
@@ -276,7 +276,7 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     assert_eq!(ids("q=love").await, [77], "too many matches to know the best");
     assert_eq!(ids("track_name=love&artist_name=beatles").await, [77]);
     let exact = ids("track_name=love&artist_name=the%20beatles").await;
-    assert_eq!(exact.len(), 20);
+    assert_eq!((exact.len(), exact[0]), (20, 1001), "the most frequent length first, each once");
     assert_eq!(
         ids("q=%E7%B1%B3%E6%B4%A5%E7%8E%84%E5%B8%AB%20%E3%81%8C%E3%82%89%E3%81%8F%E3%81%9F").await,
         [5]
