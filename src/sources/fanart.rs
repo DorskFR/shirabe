@@ -140,6 +140,7 @@ mod tests {
                 tmdb: None,
                 tvdb: None,
                 fanart: None,
+                lrclib: None,
             },
         };
         let report = FanartSource::new(None, config(None)).refresh(&ctx).await;

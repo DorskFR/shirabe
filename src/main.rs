@@ -21,16 +21,7 @@ async fn main() -> anyhow::Result<()> {
         return migrate::run(&config, db).await;
     }
 
-    let pools = Pools::connect(
-        &config.database_url,
-        config.shirabe_database_url.as_deref(),
-        config.imdb_database_url.as_deref(),
-        config.tmdb_database_url.as_deref(),
-        config.tvdb_database_url.as_deref(),
-        config.fanart_database_url.as_deref(),
-        config.db_pool_size,
-    )
-    .await?;
+    let pools = Pools::connect(&config).await?;
     let tvdb_tokens = TokenStore::new();
     let registry = Registry::with_defaults(pools.clone(), config.clone(), tvdb_tokens.clone());
 

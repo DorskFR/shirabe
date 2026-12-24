@@ -244,6 +244,7 @@ mod tests {
             tmdb: None,
             tvdb: None,
             fanart: None,
+            lrclib: None,
         };
         let tvdb_tokens = TokenStore::new();
         let registry = Registry::with_defaults(pools.clone(), config.clone(), tvdb_tokens.clone());
