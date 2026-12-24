@@ -30,30 +30,39 @@ const BY_ID: &str = "
 
 /// `$1` is every word asked for, `$2` to `$4` the title, artist and album when asked for apart.
 /// `cut` tells that the words are so common that better answers may have been left out.
-/// Exact title and artist first, then the shortest names: the closest to what was asked.
+/// Famous songs are there hundreds of times, and callers choose by length: each length comes once,
+/// the most frequent first.
 const SEARCH: &str = "
     WITH found AS MATERIALIZED (
         (SELECT * FROM lrclib_track
          WHERE $2::text IS NOT NULL AND $3::text IS NOT NULL
            AND lrclib_signature(name, artist_name) = lrclib_signature($2, $3)
-         LIMIT 100)
+         LIMIT 4000)
         UNION
         (SELECT * FROM lrclib_track
          WHERE lrclib_words(name || ' ' || artist_name || ' ' || album_name) @> lrclib_words($1)
          LIMIT 200)
+    ), matching AS MATERIALIZED (
+        SELECT found.*, lrclib_key(name) AS title, lrclib_key(artist_name) AS artist
+        FROM found
+        WHERE ($3::text IS NULL OR lrclib_words(artist_name) @> lrclib_words($3))
+          AND ($4::text IS NULL
+               OR strpos(' ' || lrclib_key(album_name) || ' ',
+                         ' ' || lrclib_key($4) || ' ') > 0)
+    ), ranked AS (
+        SELECT id, lyrics_id, name, artist_name, album_name, duration,
+               ($2::text IS NOT NULL AND title = lrclib_key($2))::int
+                   + ($3::text IS NOT NULL AND artist = lrclib_key($3))::int AS exact,
+               count(*) OVER same AS copies,
+               row_number() OVER (same ORDER BY id) AS nth
+        FROM matching
+        WHERE $2::text IS NULL
+           OR strpos(' ' || title || ' ', ' ' || lrclib_key($2) || ' ') > 0
+        WINDOW same AS (PARTITION BY title, artist, round(duration))
     ), best AS MATERIALIZED (
-        SELECT * FROM (
-            SELECT DISTINCT ON (id) found.*,
-                   $2::text IS NOT NULL AND lrclib_key(name) = lrclib_key($2) AS exact
-            FROM found
-            WHERE ($2::text IS NULL
-                   OR strpos(' ' || lrclib_key(name) || ' ', ' ' || lrclib_key($2) || ' ') > 0)
-              AND ($3::text IS NULL OR lrclib_words(artist_name) @> lrclib_words($3))
-              AND ($4::text IS NULL
-                   OR strpos(' ' || lrclib_key(album_name) || ' ',
-                             ' ' || lrclib_key($4) || ' ') > 0)
-        ) matching
-        ORDER BY exact DESC, length(name) + length(artist_name) + length(album_name), id
+        SELECT *, length(name) + length(artist_name) + length(album_name) AS letters
+        FROM ranked WHERE nth = 1
+        ORDER BY exact DESC, copies DESC, letters, id
         LIMIT 20
     )
     SELECT b.id, b.name, b.artist_name, b.album_name, b.duration,
@@ -64,7 +73,7 @@ const SEARCH: &str = "
                WHERE lrclib_signature(name, artist_name) = lrclib_signature($2, $3)
            )) AS cut
     FROM best b JOIN lrclib_lyrics l ON l.id = b.lyrics_id
-    ORDER BY exact DESC, length(name) + length(artist_name) + length(album_name), b.id";
+    ORDER BY exact DESC, copies DESC, letters, b.id";
 
 #[derive(Debug, Default)]
 pub struct Question<'a> {
