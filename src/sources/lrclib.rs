@@ -312,11 +312,20 @@ fn read_dump(
     )
 }
 
-pub fn pack(plain: Option<&str>, synced: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    let mut deflate =
-        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    serde_json::to_writer(&mut deflate, &[plain, synced])?;
-    Ok(deflate.finish()?)
+/// `deflate` is reused: setting one up costs far more than compressing a song.
+fn pack(
+    deflate: &mut flate2::Compress,
+    plain: Option<&str>,
+    synced: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    let json = serde_json::to_vec(&[plain, synced])?;
+    deflate.reset();
+    // Room for text that doesn't shrink, so that one call always finishes.
+    let mut out = Vec::with_capacity(json.len() + json.len() / 100 + 64);
+    let status = deflate.compress_vec(&json, &mut out, flate2::FlushCompress::Finish)?;
+    ensure!(status == flate2::Status::StreamEnd, "compressed lyrics did not fit");
+    out.shrink_to_fit();
+    Ok(out)
 }
 
 pub fn unpack(body: &[u8]) -> anyhow::Result<[Option<String>; 2]> {
@@ -327,8 +336,9 @@ pub fn unpack(body: &[u8]) -> anyhow::Result<[Option<String>; 2]> {
 fn encode(batch: &[Lyrics]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(batch.len() * 1200);
     out.extend_from_slice(b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
+    let mut deflate = flate2::Compress::new(flate2::Compression::default(), false);
     for lyrics in batch {
-        let body = pack(lyrics.plain.as_deref(), lyrics.synced.as_deref())?;
+        let body = pack(&mut deflate, lyrics.plain.as_deref(), lyrics.synced.as_deref())?;
         out.extend_from_slice(&4_i16.to_be_bytes());
         out.extend_from_slice(&8_i32.to_be_bytes());
         out.extend_from_slice(&lyrics.id.to_be_bytes());
@@ -343,18 +353,20 @@ fn encode(batch: &[Lyrics]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The table is made in the transaction that fills it, so Postgres can skip its log.
+/// The table is made in the transaction that fills it, so Postgres can skip its log and a later
+/// vacuum, which would hold up the lyrics.
 async fn load_tracks(
     conn: &mut PgConnection,
     batches: &mut mpsc::Receiver<Batch>,
 ) -> anyhow::Result<Option<Batch>> {
     let mut tx = conn.begin().await?;
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS lrclib_track_new; CREATE TABLE lrclib_track_new (LIKE lrclib_track)",
+        "DROP TABLE IF EXISTS lrclib_track_new; CREATE TABLE lrclib_track_new (LIKE lrclib_track)
+             WITH (autovacuum_enabled = false)",
     )
     .execute(&mut *tx)
     .await?;
-    let mut copy = tx.copy_in_raw("COPY lrclib_track_new FROM STDIN").await?;
+    let mut copy = tx.copy_in_raw("COPY lrclib_track_new FROM STDIN (FREEZE)").await?;
     let next = loop {
         match batches.recv().await {
             Some(Batch::Tracks(lines)) => {
@@ -383,9 +395,12 @@ async fn switch_tracks(conn: &mut PgConnection, dump: &str) -> anyhow::Result<()
     }
     sqlx::raw_sql("ANALYZE lrclib_track_new; ANALYZE lrclib_lyrics").execute(&mut *conn).await?;
     let mut tx = conn.begin().await?;
-    sqlx::raw_sql("DROP TABLE lrclib_track; ALTER TABLE lrclib_track_new RENAME TO lrclib_track")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::raw_sql(
+        "DROP TABLE lrclib_track; ALTER TABLE lrclib_track_new RENAME TO lrclib_track;
+         ALTER TABLE lrclib_track RESET (autovacuum_enabled)",
+    )
+    .execute(&mut *tx)
+    .await?;
     for (name, _) in TRACK_INDEXES {
         sqlx::query(AssertSqlSafe(format!("ALTER INDEX {name}_new RENAME TO {name}")))
             .execute(&mut *tx)
@@ -582,7 +597,17 @@ mod tests {
 
     #[test]
     fn packed_lyrics_come_back_as_they_were() {
-        let body = pack(Some("夜に\n駆ける"), None).unwrap();
-        assert_eq!(unpack(&body).unwrap(), [Some("夜に\n駆ける".to_string()), None]);
+        let mut deflate = flate2::Compress::new(flate2::Compression::default(), false);
+        let mut noise = 1_u32;
+        let noise: String = std::iter::repeat_with(|| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            char::from_u32(0x4e00 + (noise >> 16) % 20_000).unwrap()
+        })
+        .take(50_000)
+        .collect();
+        for text in ["", "夜に\n駆ける", &noise] {
+            let body = pack(&mut deflate, Some(text), None).unwrap();
+            assert_eq!(unpack(&body).unwrap(), [Some(text.to_string()), None]);
+        }
     }
 }
