@@ -9,14 +9,18 @@ use crate::sources::lrclib::unpack;
 /// The copy sits on slow disks: a search that takes longer than this goes to LRCLIB instead.
 const TIME_LIMIT: &str = "SET LOCAL statement_timeout = '1s'";
 
+/// The song is chosen before its lyrics are read: famous ones are there hundreds of times.
 const BY_SIGNATURE: &str = "
+    WITH first AS MATERIALIZED (
+        SELECT * FROM lrclib_track
+        WHERE lrclib_signature(name, artist_name) = lrclib_signature($1, $2)
+          AND ($3::text IS NULL OR lrclib_key(album_name) = lrclib_key($3))
+          AND ($4::float8 IS NULL OR duration BETWEEN $4 - 2 AND $4 + 2)
+        ORDER BY id LIMIT 1
+    )
     SELECT t.id, t.name, t.artist_name, t.album_name, t.duration,
            l.instrumental, l.word_sync, l.body
-    FROM lrclib_track t JOIN lrclib_lyrics l ON l.id = t.lyrics_id
-    WHERE lrclib_signature(t.name, t.artist_name) = lrclib_signature($1, $2)
-      AND ($3::text IS NULL OR lrclib_key(t.album_name) = lrclib_key($3))
-      AND ($4::float8 IS NULL OR t.duration BETWEEN $4 - 2 AND $4 + 2)
-    ORDER BY t.id LIMIT 1";
+    FROM first t JOIN lrclib_lyrics l ON l.id = t.lyrics_id";
 
 const BY_ID: &str = "
     SELECT t.id, t.name, t.artist_name, t.album_name, t.duration,

@@ -155,6 +155,16 @@ async fn breaking_dump_server(most: usize) -> String {
     base
 }
 
+/// Copies of a song have to lie next to each other: a slow disk moves once for all of them.
+async fn assert_sorted(pool: &sqlx::PgPool) {
+    let artists: Vec<String> =
+        sqlx::query_scalar("SELECT lrclib_key(artist_name) FROM lrclib_track ORDER BY ctid")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert!(artists.is_sorted(), "{artists:?}");
+}
+
 async fn set_tries(library: &str, dump: &str, tries: i32) {
     let pool = shirabe::db::connect(library, 1).await.unwrap();
     sqlx::query(
@@ -222,6 +232,8 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     assert!(report.ok, "{}", report.summary);
     assert_eq!(report.detail["tracks"], 9);
     assert_eq!(report.detail["new_lyrics"], 9);
+    let pool = shirabe::db::connect(&library, 1).await.unwrap();
+    assert_sorted(&pool).await;
     let again = st.registry.run_refresh("lrclib").await.unwrap();
     assert!(again.summary.contains("still the newest"), "{}", again.summary);
 
@@ -249,7 +261,6 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     assert_eq!(ids("track_name=nightcall&artist_name=kavinsky").await, [1, 3]);
     assert_eq!(ids("q=nightcall").await, [1, 3, 2]);
 
-    let pool = shirabe::db::connect(&library, 1).await.unwrap();
     sqlx::query(
         "INSERT INTO lrclib_track SELECT 1000 + g, 2, 1, 'Love', 'The Beatles', 'Take ' || g
          FROM generate_series(1, 250) g",
