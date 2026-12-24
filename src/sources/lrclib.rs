@@ -39,14 +39,14 @@ const COPY_LYRICS: &str =
 
 /// Index name and definition. The new track list gets them under a `_new` name.
 const TRACK_INDEXES: &[(&str, &str)] = &[
-    ("lrclib_track_pkey", "UNIQUE INDEX {name} ON {table} (id)"),
+    ("lrclib_track_pkey", "UNIQUE INDEX <name> ON <table> (id)"),
     (
         "lrclib_track_signature_idx",
-        "INDEX {name} ON {table} (lrclib_signature(name, artist_name), duration)",
+        "INDEX <name> ON <table> (lrclib_signature(name, artist_name), duration)",
     ),
     (
         "lrclib_track_words_idx",
-        "INDEX {name} ON {table} USING gin \
+        "INDEX <name> ON <table> USING gin \
          (lrclib_words(name || ' ' || artist_name || ' ' || album_name)) WITH (fastupdate = off)",
     ),
 ];
@@ -371,7 +371,7 @@ async fn load_tracks(
 }
 
 fn index_sql(definition: &str, name: &str, table: &str) -> String {
-    format!("CREATE {}", definition.replace("{name}", name).replace("{table}", table))
+    format!("CREATE {}", definition.replace("<name>", name).replace("<table>", table))
 }
 
 /// Indexes the new track list, then puts it in the place of the old one.
