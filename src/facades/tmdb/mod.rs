@@ -53,6 +53,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/3/tv/{id}", get(tv))
         .route("/3/tv/{id}/season/{n}", get(tv_season))
         .route("/3/movie/{id}", get(movie))
+        .route("/3/find/{id}", get(find))
 }
 
 /// `GET /3/configuration` → static TMDB image-config block, answered locally.
@@ -169,6 +170,21 @@ async fn movie(
     Query(params): Query<Value>,
 ) -> Response {
     detail(&state, "movie", &id, &params).await
+}
+
+/// `GET /3/find/{id}?external_source=imdb_id|tvdb_id` →
+/// `{movie_results:[…],tv_results:[…],tv_episode_results:[…],…}`.
+#[tracing::instrument(skip_all)]
+async fn find(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<Value>,
+) -> Response {
+    let source = params.get("external_source").and_then(Value::as_str).unwrap_or_default();
+    let Some(external) = service::ExternalId::parse(source, &id) else {
+        return tmdb_error(StatusCode::BAD_REQUEST, 34, "invalid id or external_source");
+    };
+    answer(service::find(&state, external).await)
 }
 
 /// `GET /3/tv/{id}/season/{n}` → `{episodes:[{episode_number,name,runtime}]}`.

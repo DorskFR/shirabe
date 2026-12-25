@@ -211,22 +211,47 @@ pub async fn ia_security_headers(req: Request, next: Next) -> Response {
 
 #[tracing::instrument(skip_all)]
 async fn release(state: State<Arc<AppState>>, uri: OriginalUri) -> Response {
-    redirect_layer(&state, &uri).await
+    let key = layer_key(&uri);
+    let resp = redirect_layer(&state, key).await;
+    if resp.status() == StatusCode::NOT_FOUND
+        && let Some((mbid, image)) = front_of_release(key)
+        && let Ok(Some(group)) = crate::repo::release_group_of(&state.pools.musicbrainz, mbid)
+            .await
+            .inspect_err(|e| tracing::warn!(error = %e, "release group of a cover failed"))
+    {
+        // Another edition of the same album often has the cover this one lacks.
+        let of_group = redirect_layer(&state, &format!("/release-group/{group}/{image}")).await;
+        if of_group.status() != StatusCode::NOT_FOUND {
+            return of_group;
+        }
+    }
+    resp
+}
+
+/// The release and the image name of a `/release/{mbid}/front[-size]` key.
+fn front_of_release(key: &str) -> Option<(uuid::Uuid, &str)> {
+    let (mbid, image) = key.strip_prefix("/release/")?.split_once('/')?;
+    let front = image == "front" || (image.starts_with("front-") && !image.contains('/'));
+    if front { Some((mbid.parse().ok()?, image)) } else { None }
 }
 
 #[tracing::instrument(skip_all)]
 async fn release_group(state: State<Arc<AppState>>, uri: OriginalUri) -> Response {
-    redirect_layer(&state, &uri).await
+    redirect_layer(&state, layer_key(&uri)).await
+}
+
+fn layer_key(uri: &OriginalUri) -> &str {
+    let path =
+        uri.path_and_query().map_or_else(|| uri.path(), axum::http::uri::PathAndQuery::as_str);
+    strip_mount_prefix(path)
 }
 
 /// Proxy a `/release` or `/release-group` request to Cover Art Archive, rewriting
 /// any redirect `Location` to the local `/_ia/` bounce and passing other responses
 /// through unchanged.
 #[tracing::instrument(skip_all, fields(coverart.key = tracing::field::Empty, cache.hit = tracing::field::Empty))]
-async fn redirect_layer(state: &AppState, uri: &OriginalUri) -> Response {
+async fn redirect_layer(state: &AppState, key: &str) -> Response {
     let ca = &state.coverart;
-    let pq = uri.path_and_query().map_or_else(|| uri.path(), axum::http::uri::PathAndQuery::as_str);
-    let key = strip_mount_prefix(pq);
     let span = tracing::Span::current();
     span.record("coverart.key", key);
     if let Some((status, ct, body)) = cache_get(ca, key, MANIFEST_TTL_SECS, MANIFEST_TTL_SECS).await

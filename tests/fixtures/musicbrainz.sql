@@ -110,7 +110,8 @@ CREATE TABLE musicbrainz.artist_credit_name (
     artist_credit integer NOT NULL,
     position      smallint NOT NULL,
     artist        integer NOT NULL,
-    name          text NOT NULL
+    name          text NOT NULL,
+    join_phrase   text NOT NULL DEFAULT ''
 );
 
 CREATE TABLE musicbrainz.release_group_primary_type (

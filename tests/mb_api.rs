@@ -490,3 +490,64 @@ async fn a_full_width_typo_is_still_found_within_an_artist() {
         releases(&pool, "ＨＡＲＢＯＵＲ ＬＩＧＨＴ", Some("Seaside Radio"), 0.3).await;
     assert_eq!(titles, ["Harbour Lights", "Harbour Lights"]);
 }
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_credit_carries_the_printed_name_and_what_joins_it_to_the_next() {
+    let url = mb_fixture_db().await;
+    let pool = shirabe::db::connect(&url, 1).await.unwrap();
+    sqlx::query(
+        "UPDATE musicbrainz.artist_credit_name SET name = 'S. Radio', join_phrase = ' feat. '
+         WHERE artist_credit = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let st = state_with_db(&url, &[]);
+    for query in [
+        format!("release/{RELEASE_MBID}?fmt=json&inc=artist-credits+media+recordings"),
+        format!("release-group/{RELEASE_GROUP_MBID}?fmt=json&inc=artist-credits+releases"),
+        format!("recording/{RECORDING_MBID}?fmt=json&inc=artist-credits+releases"),
+    ] {
+        let (_, body) = get(&st, &format!("/ws/2/{query}")).await;
+        let credit = &body["artist-credit"][0];
+        assert_eq!(credit["name"], "S. Radio", "{query}");
+        assert_eq!(credit["joinphrase"], " feat. ", "{query}");
+        assert_eq!(credit["artist"]["id"], ARTIST_MBID, "{query}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_release_without_a_cover_shows_the_one_of_its_group() {
+    let upstream = wiremock::MockServer::start().await;
+    let answer = |route: String, status: u16| {
+        let found = wiremock::ResponseTemplate::new(status)
+            .insert_header("location", "https://archive.org/download/x/front.jpg");
+        wiremock::Mock::given(wiremock::matchers::path(route)).respond_with(found)
+    };
+    answer(format!("/release/{RELEASE_MBID}/front-500"), 404).mount(&upstream).await;
+    answer(format!("/release/{RELEASE_MBID}/back"), 404).mount(&upstream).await;
+    answer(format!("/release/{RECORDING_MBID}/front"), 404).mount(&upstream).await;
+    answer(format!("/release-group/{RELEASE_GROUP_MBID}/front-500"), 307).mount(&upstream).await;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_with_db(
+        &mb_fixture_db().await,
+        &[
+            "--coverart-upstream-base",
+            &upstream.uri(),
+            "--coverart-cache-dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    for (route, status) in [
+        (format!("/coverart/release/{RELEASE_MBID}/front-500"), 307),
+        (format!("/release/{RELEASE_MBID}/front-500"), 307),
+        (format!("/release/{RELEASE_MBID}/back"), 404),
+        (format!("/release/{RECORDING_MBID}/front"), 404),
+    ] {
+        let resp = common::send(&st, "GET", &route).await;
+        assert_eq!(resp.status().as_u16(), status, "{route}");
+    }
+}

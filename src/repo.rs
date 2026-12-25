@@ -222,6 +222,8 @@ async fn batch_artist_credits(
             Vec::new()
         };
         map.entry(ac_id).or_default().push(ArtistCredit {
+            name: r.try_get("credit_name")?,
+            joinphrase: r.try_get("join_phrase")?,
             artist: ArtistRef { id: gid.to_string(), name: r.try_get("credit_name")?, aliases },
         });
     }
@@ -653,10 +655,17 @@ async fn load_artist_credit(
         let aliases =
             if with_aliases { load_artist_aliases(pool, artist_id).await? } else { Vec::new() };
         credits.push(ArtistCredit {
+            name: row.try_get("credit_name")?,
+            joinphrase: row.try_get("join_phrase")?,
             artist: ArtistRef { id: gid.to_string(), name: row.try_get("credit_name")?, aliases },
         });
     }
     Ok(credits)
+}
+
+/// The release group a release belongs to.
+pub async fn release_group_of(pool: &PgPool, release: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(queries::RELEASE_GROUP_OF).bind(release).fetch_optional(pool).await
 }
 
 // ── Release dates ─────────────────────────────────────────
@@ -1379,6 +1388,8 @@ mod tests {
 
     fn credit(name: &str) -> ArtistCredit {
         ArtistCredit {
+            name: name.into(),
+            joinphrase: String::new(),
             artist: ArtistRef { id: uuid(9).to_string(), name: name.into(), aliases: Vec::new() },
         }
     }

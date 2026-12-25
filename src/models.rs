@@ -102,6 +102,10 @@ pub struct ArtistRef {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct ArtistCredit {
+    /// The name as printed on this release or track.
+    pub name: String,
+    /// What stands between this name and the next.
+    pub joinphrase: String,
     pub artist: ArtistRef,
 }
 
@@ -281,6 +285,8 @@ mod tests {
             first_release_date: "1997-09-20".into(),
             disambiguation: String::new(),
             artist_credit: vec![ArtistCredit {
+                name: "Björk Guðmundsdóttir".into(),
+                joinphrase: String::new(),
                 artist: ArtistRef {
                     id: "87c5dedd-371d-4a53-9f7f-80522fb7f3cb".into(),
                     name: "Björk".into(),
@@ -479,6 +485,8 @@ mod tests {
             status: Some("Official".into()),
             disambiguation: Some("UK edition".into()),
             artist_credit: vec![ArtistCredit {
+                name: String::new(),
+                joinphrase: String::new(),
                 artist: ArtistRef {
                     id: "87c5dedd-371d-4a53-9f7f-80522fb7f3cb".into(),
                     name: "Björk".into(),
@@ -624,6 +632,8 @@ mod tests {
             length: Some(305_000),
             score: Some(98),
             artist_credit: vec![ArtistCredit {
+                name: String::new(),
+                joinphrase: String::new(),
                 artist: ArtistRef {
                     id: "87c5dedd-371d-4a53-9f7f-80522fb7f3cb".into(),
                     name: "Björk".into(),
