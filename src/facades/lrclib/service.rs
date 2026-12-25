@@ -93,6 +93,30 @@ fn answer_from(cached: Cached) -> Result<Value, UpstreamError> {
     }
 }
 
+/// A title without what editions add to it: "Song (Remastered)", "Song - 2011 Remaster". The
+/// length still tells whether the lyrics fit.
+fn bare_title(title: &str) -> Option<String> {
+    const ADDED: [&str; 8] =
+        ["remaster", "version", "edit", "mix", "live", "mono", "stereo", "demo"];
+    let mut bare = String::new();
+    let mut depth = 0_u32;
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '（' => depth += 1,
+            ')' | ']' | '）' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    if let Some((song, added)) = bare.rsplit_once(" - ")
+        && ADDED.iter().any(|word| added.to_lowercase().contains(word))
+    {
+        bare = song.to_string();
+    }
+    let bare = bare.trim();
+    (bare != title.trim() && bare.chars().any(char::is_alphanumeric)).then(|| bare.to_string())
+}
+
 fn question(params: &[(String, String)]) -> Question<'_> {
     let get = |name: &str| params.iter().find(|(key, _)| key == name).map(|(_, v)| v.as_str());
     Question {
@@ -125,9 +149,16 @@ async fn from_library(
         "get" => library::by_signature(pool, &asked)
             .await
             .map(|found| found.map(|record| (record, true))),
-        "search" if asked.words.or(asked.track).is_some() => library::search(pool, &asked)
-            .await
-            .map(|(found, best)| (!found.is_empty()).then_some((Value::Array(found), best))),
+        "search" if asked.words.or(asked.track).is_some() => {
+            let mut answer = library::search(pool, &asked).await;
+            let bare = asked.track.and_then(bare_title);
+            if let (Ok((found, _)), Some(bare)) = (&answer, &bare)
+                && found.is_empty()
+            {
+                answer = library::search(pool, &Question { track: Some(bare), ..asked }).await;
+            }
+            answer.map(|(found, best)| (!found.is_empty()).then_some((Value::Array(found), best)))
+        }
         _ => return None,
     };
     answer.inspect_err(|e| tracing::warn!(error = %e, kind, "lrclib library read failed")).ok()?
@@ -222,6 +253,20 @@ mod tests {
 
     fn params(pairs: &[(&str, &str)]) -> Params {
         pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn a_title_loses_what_editions_add() {
+        for (title, bare) in [
+            ("Creep (Remastered) [Mono]", Some("Creep")),
+            ("Heroes - 2017 Remaster", Some("Heroes")),
+            ("恋（Live）", Some("恋")),
+            ("Anti - Hero", None),
+            ("Yesterday", None),
+            ("(Intro)", None),
+        ] {
+            assert_eq!(bare_title(title).as_deref(), bare, "{title}");
+        }
     }
 
     #[test]

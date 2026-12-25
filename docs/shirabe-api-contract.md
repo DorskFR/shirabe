@@ -164,12 +164,13 @@ Default upstream base `https://api4.thetvdb.com/v4`. Auth is faked: callers may
 send any apikey/pin; Shirabe mints its own opaque token and uses the server-side
 key upstream. Any `Authorization: Bearer <token>` is accepted on non-login
 calls. Each data handler serves a fresh row from `tvdb_cache`
-(TTL `TVDB_CACHE_TTL_DAYS`, default 7d) when present, otherwise fetches upstream
+(TTL `TVDB_CACHE_TTL_DAYS`, default 7d; running series and new episodes 12 h) when present, otherwise fetches upstream
 once and caches the payload.
 
 | Endpoint | Shape consumers parse |
 |---|---|
 | `POST /v4/login` `{apikey,pin}` | `{ "data": { "token": "<minted>" } }` (any body accepted; 503 failure shape when no server key) |
+| `GET /v4/series/slug/{slug}`, `GET /v4/movies/slug/{slug}` | the record behind a thetvdb.com link |
 | `GET /v4/search?type=series&query=` | `{ "status": "success", "data": [ { "tvdb_id": "series-1396", "name", "year", "aliases": [], "translations": { "<lang>": "<name>" } } ] }` — local-first probe, live results merged/deduped by `tvdb_id`; `name`/`aliases`/`translations` preserved verbatim (non-latin scoring); the upstream `links` block is dropped (search is not paged) |
 | `GET /v4/series/{id}` | series record |
 | `GET /v4/series/{id}/extended` | `{ "data": { "name", "firstAired", "seasons": [ { …, "type": { "type": "official"\|"dvd"\|… } } ], "remoteIds": [...] } }` |
@@ -186,12 +187,13 @@ Ids are accepted as bare integers (`1396`) or prefixed slugs (`series-1396`,
 
 Default upstream base `https://api.themoviedb.org/3`. The `api_key` query param
 is **accepted and ignored**. Each handler is cache-first against `tmdb_cache`
-(TTL `TMDB_CACHE_TTL_DAYS`, default 7d).
+(TTL `TMDB_CACHE_TTL_DAYS`, default 7d; running series and new episodes 12 h).
 
 | Endpoint | Shape consumers parse |
 |---|---|
 | `GET /3/configuration` | static TMDB image-config block, answered locally (no upstream call) |
 | `GET /3/search/tv?query=` | `{ "page": 1, "results": [ { "id", "name", "original_name", "first_air_date", "overview", "popularity", … } ], "total_pages": 1, "total_results": <n> }` |
+| `GET /3/find/{id}?external_source=imdb_id\|tvdb_id` | `{ "movie_results": [], "tv_results": [ { "id", "media_type", "name", … } ], "tv_season_results": [], "tv_episode_results": [], "person_results": [] }`; an unknown id gives empty lists, remembered for 6 h |
 | `GET /3/search/movie?query=` | same envelope with `{ "id", "title", "original_title", "release_date", "overview", … }` results |
 | `GET /3/tv/{id}` | `{ "name", "first_air_date", "seasons": [ { "season_number", "name" } ], "external_ids": { "imdb_id" }, … }` |
 | `GET /3/tv/{id}/season/{n}` | `{ "episodes": [ { "episode_number", "name", "runtime" } ] }` |

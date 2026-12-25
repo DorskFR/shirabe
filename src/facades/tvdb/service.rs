@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 
 use super::resource;
-use crate::facades::upstream::{Failure, MISS_TTL_SECS, UpstreamError, read_json};
+use crate::facades::upstream::{
+    Failure, MISS_TTL_SECS, RUNNING_TTL_SECS, UpstreamError, has_new_episodes, read_json,
+};
 use crate::telemetry::client::TracedSend;
 use crate::{AppState, images, search};
 
@@ -62,6 +64,21 @@ async fn search_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
         return Some(found);
     }
     cache_read(state, id, kind, miss_ttl(state)).await
+}
+
+/// A remembered record, unless it is of a running series and older than half a day.
+async fn record_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    let found = cache_get(state, id, kind).await?;
+    let running = match kind {
+        "series" | "series_extended" => found["data"]["status"]["name"] != "Ended",
+        "series_episodes" => has_new_episodes(&found["data"]["episodes"], "aired"),
+        _ => false,
+    };
+    if !running {
+        return Some(found);
+    }
+    let ttl = RUNNING_TTL_SECS.min(state.config.tvdb_cache_ttl_days * 86_400);
+    cache_read(state, id, kind, ttl).await
 }
 
 fn miss_ttl(state: &AppState) -> i64 {
@@ -224,7 +241,7 @@ async fn cached_record(
     path: &str,
     extra: &[(&str, String)],
 ) -> Result<Value, Failure> {
-    if let Some(cached) = cache_get(state, cache_id, cache_kind).await {
+    if let Some(cached) = record_get(state, cache_id, cache_kind).await {
         return Ok(with_images(state, cached));
     }
     if let Some(miss) = miss_get(state, cache_id, cache_kind).await {
@@ -240,6 +257,11 @@ async fn cached_record(
         }
         Err(e) => {
             tracing::warn!(error = %e, path, "tvdb {cache_kind} upstream failed");
+            if !matches!(e, UpstreamError::NotFound(_))
+                && let Some(older) = cache_get(state, cache_id, cache_kind).await
+            {
+                return Ok(with_images(state, older));
+            }
             Err(failed(state, cache_id, cache_kind, e).await)
         }
     }
@@ -254,6 +276,14 @@ pub async fn series_detail(state: &AppState, id: i64, extended: bool) -> Result<
         ("series", format!("series/{id}"))
     };
     cached_record(state, id, cache_kind, &path, &[]).await
+}
+
+/// The record behind the name in a TheTVDB link. `kind` is `series` or `movies`; the caller has
+/// checked the slug.
+#[tracing::instrument(skip(state))]
+pub async fn by_slug(state: &AppState, kind: &str, slug: &str) -> Result<Value, Failure> {
+    let id = stable_cache_id(slug);
+    cached_record(state, id, &format!("{kind}_slug"), &format!("{kind}/slug/{slug}"), &[]).await
 }
 
 pub struct EpisodePage<'a> {

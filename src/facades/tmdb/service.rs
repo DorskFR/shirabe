@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::resource;
-use crate::facades::upstream::{Failure, MISS_TTL_SECS, UpstreamError, read_json};
+use crate::facades::upstream::{
+    Failure, MISS_TTL_SECS, RUNNING_TTL_SECS, UpstreamError, has_new_episodes, read_json,
+};
 use crate::search::{self, ScoredHit, SessionKnobs};
 use crate::telemetry::client::TracedSend;
 use crate::{AppState, images};
@@ -60,12 +62,44 @@ async fn cache_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
 }
 
 /// A remembered search. One that found nothing is asked again as soon as a 404: titles get added.
-async fn search_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+async fn found_get(state: &AppState, id: i64, kind: &str, lists: &[&str]) -> Option<Value> {
     let found = cache_get(state, id, kind).await?;
-    if found["results"].as_array().is_some_and(|list| !list.is_empty()) {
+    let full = |list: &&str| found[*list].as_array().is_some_and(|list| !list.is_empty());
+    if lists.iter().any(full) {
         return Some(found);
     }
     cache_read(state, id, kind, miss_ttl(state)).await
+}
+
+/// A remembered record, unless it is of a running series and older than half a day.
+async fn record_get(state: &AppState, id: i64, kind: &str) -> Option<Value> {
+    let found = cache_get(state, id, kind).await?;
+    let over = |status: &str| matches!(status, "Ended" | "Canceled");
+    let running = match kind {
+        "tv" => !found["status"].as_str().is_some_and(over),
+        "tv_season" => has_new_episodes(&found["episodes"], "air_date"),
+        _ => false,
+    };
+    if !running {
+        return Some(found);
+    }
+    let ttl = RUNNING_TTL_SECS.min(state.config.tmdb_cache_ttl_days * 86_400);
+    cache_read(state, id, kind, ttl).await
+}
+
+/// What to say when upstream fails: the older record where there is one.
+async fn older_or(
+    state: &AppState,
+    id: i64,
+    kind: &str,
+    err: UpstreamError,
+) -> Result<Value, Failure> {
+    if !matches!(err, UpstreamError::NotFound(_))
+        && let Some(older) = cache_get(state, id, kind).await
+    {
+        return Ok(older);
+    }
+    Err(failed(state, id, kind, err).await)
 }
 
 fn miss_ttl(state: &AppState) -> i64 {
@@ -166,7 +200,7 @@ fn rank_by_popularity(results: &mut Value) {
 }
 
 /// Bump to invalidate stale cached search payloads when the result shape changes.
-const SEARCH_SHAPE_VERSION: u64 = 3;
+const SEARCH_SHAPE_VERSION: u64 = 4;
 
 /// Hash a search query string to a stable cache id (search rows are keyed by id +
 /// kind like detail rows; the query has no numeric id of its own).
@@ -381,7 +415,7 @@ pub async fn search(state: &AppState, kind: &str, raw: &str) -> Result<Value, Fa
     let cache_kind = format!("search_{kind}");
     let cache_id = search_cache_id(&query);
 
-    if let Some(cached) = search_get(state, cache_id, &cache_kind).await {
+    if let Some(cached) = found_get(state, cache_id, &cache_kind, &["results"]).await {
         return Ok(with_images(state, cached));
     }
 
@@ -524,7 +558,7 @@ pub async fn detail(
         with_images(state, payload)
     };
 
-    let cached = cache_get(state, id, kind).await;
+    let cached = record_get(state, id, kind).await;
     if let Some(payload) = &cached
         && cached_satisfies(payload, appends)
     {
@@ -559,10 +593,60 @@ pub async fn detail(
             tracing::warn!(error = %e, kind, id, "tmdb detail upstream failed");
             match cached {
                 Some(payload) => Ok(serve(payload)),
-                None => Err(failed(state, id, kind, e).await),
+                None => older_or(state, id, kind, e).await.map(serve),
             }
         }
     }
+}
+
+const FIND_LISTS: [&str; 5] =
+    ["movie_results", "tv_results", "tv_season_results", "tv_episode_results", "person_results"];
+
+/// The ids of other providers that lead to a TMDB title.
+#[derive(Clone, Copy, Debug)]
+pub enum ExternalId {
+    Imdb(i64),
+    Tvdb(i64),
+}
+
+impl ExternalId {
+    /// `None` for a source or an id that TMDB would not know.
+    pub fn parse(source: &str, id: &str) -> Option<Self> {
+        let number = |digits: &str| {
+            let valid =
+                (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+            digits.parse().ok().filter(|_| valid)
+        };
+        match source {
+            "imdb_id" => id.strip_prefix("tt").and_then(number).map(Self::Imdb),
+            "tvdb_id" => number(id).map(Self::Tvdb),
+            _ => None,
+        }
+    }
+}
+
+/// The titles behind another provider's id. An unknown id is an answer with empty lists, and is
+/// remembered no longer than a 404.
+#[tracing::instrument(skip(state))]
+pub async fn find(state: &AppState, external: ExternalId) -> Result<Value, Failure> {
+    let (number, id, source) = match external {
+        // IMDb pads its numbers to seven digits.
+        ExternalId::Imdb(number) => (number, format!("tt{number:07}"), "imdb_id"),
+        ExternalId::Tvdb(number) => (number, number.to_string(), "tvdb_id"),
+    };
+    let kind = format!("find_{source}");
+    if let Some(cached) = found_get(state, number, &kind, &FIND_LISTS).await {
+        return Ok(with_images(state, cached));
+    }
+    let Some(key) = state.config.tmdb_api_key.as_deref() else {
+        return Err(Failure::NotConfigured);
+    };
+    let query = [("external_source", source.to_string())];
+    let found = upstream_get(&state.config.tmdb_api_base, key, &format!("find/{id}"), &query)
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "tmdb find upstream failed"))?;
+    cache_put(state, number, &kind, &found).await;
+    Ok(with_images(state, found))
 }
 
 /// The caller has checked that `tv_id * 10_000 + season` is a valid, unique cache id.
@@ -570,7 +654,7 @@ pub async fn tv_season(state: &AppState, tv_id: i64, season: i64) -> Result<Valu
     let cache_kind = "tv_season";
     let cache_id = tv_id * 10_000 + season;
 
-    if let Some(cached) = cache_get(state, cache_id, cache_kind).await {
+    if let Some(cached) = record_get(state, cache_id, cache_kind).await {
         return Ok(with_images(state, cached));
     }
     if let Some(miss) = miss_get(state, cache_id, cache_kind).await {
@@ -588,7 +672,7 @@ pub async fn tv_season(state: &AppState, tv_id: i64, season: i64) -> Result<Valu
         }
         Err(e) => {
             tracing::warn!(error = %e, tv_id, season, "tmdb season upstream failed");
-            Err(failed(state, cache_id, cache_kind, e).await)
+            older_or(state, cache_id, cache_kind, e).await.map(|older| with_images(state, older))
         }
     }
 }

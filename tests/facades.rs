@@ -667,3 +667,147 @@ async fn a_search_that_found_nothing_is_asked_again_after_six_hours() {
         pool.close().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn an_imdb_or_tvdb_id_leads_to_the_tmdb_title_and_an_unknown_one_is_asked_again() {
+    let server = MockServer::start().await;
+    let buffy = json!({
+        "movie_results": [], "person_results": [], "tv_episode_results": [],
+        "tv_results": [{ "id": 95, "media_type": "tv", "name": "Buffy the Vampire Slayer" }],
+        "tv_season_results": []
+    });
+    let nothing = json!({
+        "movie_results": [], "person_results": [], "tv_episode_results": [],
+        "tv_results": [], "tv_season_results": []
+    });
+    for (id, source, body, calls) in [
+        ("tt0118276", "imdb_id", &buffy, 1),
+        ("70327", "tvdb_id", &buffy, 1),
+        ("tt9999999", "imdb_id", &nothing, 2),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/find/{id}")))
+            .and(query_param("external_source", source))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(calls)
+            .mount(&server)
+            .await;
+    }
+    let db = provider_db("tmdb").await;
+    let st = state(&[
+        "--tmdb-api-key",
+        "test-key",
+        "--tmdb-api-base",
+        &server.uri(),
+        "--tmdb-database-url",
+        &db,
+    ]);
+    let pool = shirabe::db::connect(&db, 1).await.unwrap();
+    for hours in [0, 5, 7] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tmdb_cache SET fetched_at = now() - interval '{hours} hours'"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (query, expected) in [
+            ("tt0118276?external_source=imdb_id", &buffy),
+            ("70327?external_source=tvdb_id", &buffy),
+            ("tt9999999?external_source=imdb_id", &nothing),
+        ] {
+            let answer = get(&st, &format!("/3/find/{query}")).await;
+            assert_eq!(answer, (StatusCode::OK, expected.clone()), "{query}");
+        }
+    }
+    for bad in [
+        "tt12x?external_source=imdb_id",
+        "95?external_source=imdb_id",
+        "tt0118276",
+        "95?external_source=facebook_id",
+    ] {
+        assert_eq!(get(&st, &format!("/3/find/{bad}")).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn a_thetvdb_link_name_leads_to_its_record() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "token": "t" } })))
+        .mount(&server)
+        .await;
+    for kind in ["series", "movies"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{kind}/slug/some-title-2")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "status": "success", "data": { "id": 7 } })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let st = state(&["--tvdb-api-key", "test-key", "--tvdb-api-base", &server.uri()]);
+    for kind in ["series", "movies"] {
+        let (status, body) = get(&st, &format!("/v4/{kind}/slug/some-title-2")).await;
+        assert_eq!((status, &body["data"]["id"]), (StatusCode::OK, &json!(7)));
+        let bad = get(&st, &format!("/v4/{kind}/slug/a%2F..%2Fb")).await;
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_running_series_is_asked_again_after_half_a_day_and_survives_an_outage() {
+    let server = MockServer::start().await;
+    let recent = shirabe::date::days_ago(3);
+    let answers = [
+        ("tv/1", json!({ "id": 1, "status": "Returning Series" }), 2),
+        ("tv/2", json!({ "id": 2, "status": "Ended" }), 1),
+        ("tv/1/season/6", json!({ "episodes": [{ "air_date": recent }] }), 2),
+        ("tv/1/season/1", json!({ "episodes": [{ "air_date": "2020-10-02" }] }), 1),
+    ];
+    for (route, body, calls) in &answers {
+        Mock::given(method("GET"))
+            .and(path(format!("/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        if *calls == 2 {
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+    }
+    let db = provider_db("tmdb").await;
+    let st = state(&[
+        "--tmdb-api-key",
+        "test-key",
+        "--tmdb-api-base",
+        &server.uri(),
+        "--tmdb-database-url",
+        &db,
+    ]);
+    let pool = shirabe::db::connect(&db, 1).await.unwrap();
+    for hours in [0, 13] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tmdb_cache SET fetched_at = now() - interval '{hours} hours'"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (route, body, _) in &answers {
+            let answer = get(&st, &format!("/3/{route}")).await;
+            assert_eq!(answer, (StatusCode::OK, body.clone()), "{route} after {hours} hours");
+        }
+    }
+    let calls = server.received_requests().await.unwrap().len();
+    assert_eq!(calls, 6, "ended series and old seasons stay remembered");
+    pool.close().await;
+}

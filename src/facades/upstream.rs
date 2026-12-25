@@ -7,6 +7,17 @@ use serde_json::Value;
 /// How long an upstream 404 or a search without results is remembered.
 pub const MISS_TTL_SECS: i64 = 6 * 3600;
 
+/// How long a series that still runs, or a season with new episodes, is remembered.
+pub const RUNNING_TTL_SECS: i64 = 12 * 3600;
+
+/// Whether one of these episodes aired in the last two weeks or is still to come: their titles,
+/// texts and pictures arrive around that time.
+pub fn has_new_episodes(episodes: &Value, date_key: &str) -> bool {
+    let recent = crate::date::days_ago(14);
+    let new = |episode: &Value| episode[date_key].as_str().is_some_and(|date| date > &*recent);
+    episodes.as_array().is_some_and(|episodes| episodes.iter().any(new))
+}
+
 #[derive(Debug)]
 pub enum UpstreamError {
     /// The provider says that the id does not exist, with its body when that was JSON.

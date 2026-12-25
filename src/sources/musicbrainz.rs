@@ -90,12 +90,19 @@ impl Source for MusicBrainzSource {
             }
         };
         let artist_rows = estimate_rows(&self.pool, "artist").await.unwrap_or(-1);
+        let replicated: String = sqlx::query_scalar(
+            "SELECT to_char(last_replication_date, 'YYYY-MM-DD HH24:MI TZ')
+             FROM musicbrainz.replication_control",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or_else(|_| "unknown".to_string());
         SourceHealth {
             source: self.id().to_string(),
             reachable: true,
             detail: format!(
                 "musicbrainz mirror reachable; {index_count} trgm search index(es); \
-                 artist rows~{artist_rows}"
+                 artist rows~{artist_rows}; replicated up to {replicated}"
             ),
         }
     }

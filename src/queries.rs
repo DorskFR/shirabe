@@ -437,6 +437,15 @@ pub const LOOKUP_RELEASE: &str = r"
             (SELECT new_id FROM musicbrainz.release_gid_redirect WHERE gid = $1))
         ";
 
+pub const RELEASE_GROUP_OF: &str = r"
+        SELECT rg.gid
+        FROM musicbrainz.release r
+        JOIN musicbrainz.release_group rg ON rg.id = r.release_group
+        WHERE r.id = COALESCE(
+            (SELECT id FROM musicbrainz.release WHERE gid = $1),
+            (SELECT new_id FROM musicbrainz.release_gid_redirect WHERE gid = $1))
+        ";
+
 pub const LOOKUP_RELEASE_GROUP: &str = r"
         SELECT rg.id, rg.gid, rg.name, rg.comment, rg.artist_credit,
                rgpt.name AS primary_type,
@@ -469,7 +478,7 @@ pub const BATCH_ARTIST_ALIASES: &str = r"
 
 pub const BATCH_ARTIST_CREDITS: &str = r"
         SELECT acn.artist_credit AS ac_id, a.id AS artist_id, a.gid AS artist_gid,
-               acn.name AS credit_name
+               acn.name AS credit_name, acn.join_phrase
         FROM musicbrainz.artist_credit_name acn
         JOIN musicbrainz.artist a ON a.id = acn.artist
         WHERE acn.artist_credit = ANY($1)
@@ -593,7 +602,7 @@ pub const LOAD_ARTIST_ALIASES: &str = r"
         ";
 
 pub const LOAD_ARTIST_CREDIT: &str = r"
-        SELECT a.id AS artist_id, a.gid AS artist_gid, acn.name AS credit_name
+        SELECT a.id AS artist_id, a.gid AS artist_gid, acn.name AS credit_name, acn.join_phrase
         FROM musicbrainz.artist_credit_name acn
         JOIN musicbrainz.artist a ON a.id = acn.artist
         WHERE acn.artist_credit = $1
@@ -1147,6 +1156,15 @@ pub fn catalog() -> Vec<QuerySpec> {
             db: TargetDb::Musicbrainz,
             trigram: false,
             sql: LOOKUP_RELEASE,
+            params: vec![p("gid", Uuid, "b1392450-e666-3926-a536-22c65f834433")],
+        },
+        QuerySpec {
+            id: "release_group_of",
+            title: "Release group of a release",
+            endpoint: "GET /coverart/release/{mbid}/front",
+            db: TargetDb::Musicbrainz,
+            trigram: false,
+            sql: RELEASE_GROUP_OF,
             params: vec![p("gid", Uuid, "b1392450-e666-3926-a536-22c65f834433")],
         },
         QuerySpec {

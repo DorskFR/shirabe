@@ -165,6 +165,17 @@ async fn assert_sorted(pool: &sqlx::PgPool) {
     assert!(artists.is_sorted(), "{artists:?}");
 }
 
+/// 250 copies of one song, 200 of them of the same length.
+async fn add_copies(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO lrclib_track SELECT 1000 + g, 2, greatest(g, 200), 'Love', 'The Beatles',
+             'Take ' || g FROM generate_series(1, 250) g",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn set_tries(library: &str, dump: &str, tries: i32) {
     let pool = shirabe::db::connect(library, 1).await.unwrap();
     sqlx::query(
@@ -260,14 +271,12 @@ async fn the_local_copy_answers_first_and_what_it_lacks_goes_upstream() {
     };
     assert_eq!(ids("track_name=nightcall&artist_name=kavinsky").await, [1, 3]);
     assert_eq!(ids("q=nightcall").await, [1, 3, 2]);
+    assert_eq!(
+        ids("track_name=Nightcall%20%282014%20Edit%29&artist_name=london%20grammar").await,
+        [2]
+    );
 
-    sqlx::query(
-        "INSERT INTO lrclib_track SELECT 1000 + g, 2, greatest(g, 200), 'Love', 'The Beatles',
-             'Take ' || g FROM generate_series(1, 250) g",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    add_copies(&pool).await;
     Mock::given(path("/search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": 77 }])))
         .expect(2)

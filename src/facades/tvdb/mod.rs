@@ -56,6 +56,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/v4/series/{id}/episodes/{season_type}", get(series_episodes))
         .route("/v4/series/{id}/episodes/{season_type}/{lang}", get(series_episodes_lang))
         .route("/v4/movies/{id}", get(movie))
+        .route("/v4/series/slug/{slug}", get(series_by_slug))
+        .route("/v4/movies/slug/{slug}", get(movie_by_slug))
 }
 
 /// TheTVDB-shaped failure body + status. Used when the key is absent or upstream
@@ -215,6 +217,26 @@ async fn movie(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Re
         return tvdb_failure(StatusCode::BAD_REQUEST, "invalid movie id");
     };
     answer(service::movie(&state, id).await)
+}
+
+async fn by_slug(state: &AppState, kind: &str, slug: &str) -> Response {
+    let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    if slug.is_empty() || slug.len() > 200 || !slug.bytes().all(valid) {
+        return tvdb_failure(StatusCode::BAD_REQUEST, "invalid slug");
+    }
+    answer(service::by_slug(state, kind, slug).await)
+}
+
+/// `GET /v4/series/slug/{slug}`: the series behind a TheTVDB link.
+#[tracing::instrument(skip_all)]
+async fn series_by_slug(State(state): State<Arc<AppState>>, Path(slug): Path<String>) -> Response {
+    by_slug(&state, "series", &slug).await
+}
+
+/// `GET /v4/movies/slug/{slug}`: the film behind a TheTVDB link.
+#[tracing::instrument(skip_all)]
+async fn movie_by_slug(State(state): State<Arc<AppState>>, Path(slug): Path<String>) -> Response {
+    by_slug(&state, "movies", &slug).await
 }
 
 #[cfg(test)]
