@@ -12,14 +12,15 @@
 
 /// A title (`$1`) matching `{col}` by whole words: indexable, so the planner
 /// intersects the title and artist-credit indexes instead of reading every
-/// recording of a prolific artist.
+/// recording of a prolific artist. Never `websearch_to_tsquery`: it reads the dash
+/// in "Harbor - Live" as NOT.
 macro_rules! title_words_match {
     ($col:literal) => {
         concat!(
             "to_tsvector('simple', musicbrainz.f_unaccent(",
             $col,
             "))
-                 @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1))"
+                 @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1))"
         )
     };
 }
@@ -35,6 +36,22 @@ macro_rules! title_resembles {
              OR word_similarity(musicbrainz.f_unaccent($1), musicbrainz.f_unaccent(",
             $col,
             ")) >= show_limit())"
+        )
+    };
+}
+
+/// The artist credit in `{col}` names the artist with MBID `$1`, also when that
+/// MBID was merged into another artist.
+macro_rules! credited_to_artist {
+    ($col:literal) => {
+        concat!(
+            "EXISTS (
+            SELECT 1 FROM musicbrainz.artist_credit_name acn
+            WHERE acn.artist_credit = ",
+            $col,
+            " AND acn.artist = COALESCE(
+                (SELECT id FROM musicbrainz.artist WHERE gid = $1),
+                (SELECT new_id FROM musicbrainz.artist_gid_redirect WHERE gid = $1)))"
         )
     };
 }
@@ -61,21 +78,21 @@ pub const SEARCH_ARTISTS: &str = r"
                               similarity(musicbrainz.f_unaccent(a.sort_name), musicbrainz.f_unaccent($1))) AS score
               FROM musicbrainz.artist a
               WHERE to_tsvector('simple', musicbrainz.f_unaccent(a.name))
-                    @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1)) )
+                    @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1)) )
             UNION ALL
             ( SELECT a.id, a.gid, a.name,
                      GREATEST(similarity(musicbrainz.f_unaccent(a.name), musicbrainz.f_unaccent($1)),
                               similarity(musicbrainz.f_unaccent(a.sort_name), musicbrainz.f_unaccent($1))) AS score
               FROM musicbrainz.artist a
               WHERE to_tsvector('simple', musicbrainz.f_unaccent(a.sort_name))
-                    @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1)) )
+                    @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1)) )
             UNION ALL
             ( SELECT a.id, a.gid, a.name,
                      similarity(musicbrainz.f_unaccent(aa.name), musicbrainz.f_unaccent($1)) AS score
               FROM musicbrainz.artist_alias aa
               JOIN musicbrainz.artist a ON a.id = aa.artist
               WHERE to_tsvector('simple', musicbrainz.f_unaccent(aa.name))
-                    @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1)) )
+                    @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1)) )
         ) c
         GROUP BY c.id, c.gid, c.name
         ORDER BY score DESC, c.id ASC
@@ -134,7 +151,7 @@ pub const SEARCH_ARTISTS_FUZZY: &str = r"
         ";
 
 // SHIB-23: FTS + f_unaccent fast path. `to_tsvector(f_unaccent(name)) @@
-// websearch_to_tsquery(f_unaccent(q))` reduces a multi-word title to the handful
+// plainto_tsquery(f_unaccent(q))` reduces a multi-word title to the handful
 // of rows containing every word (accent-folded, so 'sigur ros' matches 'Sigur
 // Rós'), ranked by similarity(). The artist filter ($2) is a correlated SCALAR
 // subquery on artist_credit's primary key, evaluated per title candidate, and
@@ -153,7 +170,7 @@ pub const SEARCH_RELEASES: &str = r"
                               WHERE ac.id = r.artist_credit) END AS ac_name
             FROM musicbrainz.release r
             WHERE to_tsvector('simple', musicbrainz.f_unaccent(r.name))
-                  @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1))
+                  @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1))
               AND ($3::int IS NULL OR EXISTS (
                     SELECT 1 FROM musicbrainz.release_country rc
                     WHERE rc.release = r.id AND rc.date_year = $3
@@ -163,7 +180,7 @@ pub const SEARCH_RELEASES: &str = r"
               AND ($5::text IS NULL OR EXISTS (
                     SELECT 1 FROM musicbrainz.release_group rg
                     JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
-                    WHERE rg.id = r.release_group AND lower(rgpt.name) = lower($5)))
+                    WHERE rg.id = r.release_group AND lower(rgpt.name) = ANY(regexp_split_to_array(lower($5), '\s+or\s+'))))
               AND ($6::text IS NULL OR EXISTS (
                     SELECT 1 FROM musicbrainz.release_status rs
                     WHERE rs.id = r.status AND lower(rs.name) = lower($6)))
@@ -199,7 +216,7 @@ pub const SEARCH_RELEASES_FUZZY: &str = r"
               AND ($5::text IS NULL OR EXISTS (
                     SELECT 1 FROM musicbrainz.release_group rg
                     JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
-                    WHERE rg.id = r.release_group AND lower(rgpt.name) = lower($5)))
+                    WHERE rg.id = r.release_group AND lower(rgpt.name) = ANY(regexp_split_to_array(lower($5), '\s+or\s+'))))
               AND ($6::text IS NULL OR EXISTS (
                     SELECT 1 FROM musicbrainz.release_status rs
                     WHERE rs.id = r.status AND lower(rs.name) = lower($6)))
@@ -263,7 +280,7 @@ pub const SEARCH_RELEASES_BY_ARTIST: &str = concat!(
           AND ($5::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_group rg
                 JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
-                WHERE rg.id = r.release_group AND lower(rgpt.name) = lower($5)))
+                WHERE rg.id = r.release_group AND lower(rgpt.name) = ANY(regexp_split_to_array(lower($5), '\s+or\s+'))))
           AND ($6::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_status rs
                 WHERE rs.id = r.status AND lower(rs.name) = lower($6)))
@@ -296,7 +313,7 @@ pub const SEARCH_RELEASES_BY_ARTIST_FUZZY: &str = concat!(
           AND ($5::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_group rg
                 JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
-                WHERE rg.id = r.release_group AND lower(rgpt.name) = lower($5)))
+                WHERE rg.id = r.release_group AND lower(rgpt.name) = ANY(regexp_split_to_array(lower($5), '\s+or\s+'))))
           AND ($6::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_status rs
                 WHERE rs.id = r.status AND lower(rs.name) = lower($6)))
@@ -318,7 +335,7 @@ pub const SEARCH_RECORDINGS: &str = r"
                               WHERE ac.id = rec.artist_credit) END AS ac_name
             FROM musicbrainz.recording rec
             WHERE to_tsvector('simple', musicbrainz.f_unaccent(rec.name))
-                  @@ websearch_to_tsquery('simple', musicbrainz.f_unaccent($1))
+                  @@ plainto_tsquery('simple', musicbrainz.f_unaccent($1))
         ) c
         WHERE ($2::text IS NULL OR c.ac_name % $2)
         ORDER BY (similarity(musicbrainz.f_unaccent(c.name), musicbrainz.f_unaccent($1))
@@ -369,37 +386,38 @@ pub const SEARCH_RECORDINGS_BY_ARTIST_FUZZY: &str = concat!(
         "
 );
 
-pub const BROWSE_RELEASES_BY_ARTIST: &str = r"
+pub const BROWSE_RELEASES_BY_ARTIST: &str = concat!(
+    r"
         SELECT r.id, r.gid, r.name, r.artist_credit, r.release_group,
                1.0::real AS title_score,
                COUNT(*) OVER ()::bigint AS total
         FROM musicbrainz.release r
-        WHERE EXISTS (
-            SELECT 1 FROM musicbrainz.artist_credit_name acn
-            JOIN musicbrainz.artist a ON a.id = acn.artist
-            WHERE acn.artist_credit = r.artist_credit AND a.gid = $1)
+        WHERE ",
+    credited_to_artist!("r.artist_credit"),
+    r"
           AND ($2::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_group rg
                 JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
-                WHERE rg.id = r.release_group AND lower(rgpt.name) = lower($2)))
+                WHERE rg.id = r.release_group AND lower(rgpt.name) = ANY(regexp_split_to_array(lower($2), '\s+or\s+'))))
           AND ($3::text IS NULL OR EXISTS (
                 SELECT 1 FROM musicbrainz.release_status rs
                 WHERE rs.id = r.status AND lower(rs.name) = lower($3)))
         ORDER BY r.id ASC
         LIMIT $4 OFFSET $5
-        ";
+        "
+);
 
 // MusicBrainz mirror — release-group browse
-pub const BROWSE_RELEASE_GROUPS_COUNT: &str = r"
+pub const BROWSE_RELEASE_GROUPS_COUNT: &str = concat!(
+    r"
         SELECT COUNT(*)::bigint AS total
         FROM musicbrainz.release_group rg
-        WHERE EXISTS (
-            SELECT 1 FROM musicbrainz.artist_credit_name acn
-            JOIN musicbrainz.artist a ON a.id = acn.artist
-            WHERE acn.artist_credit = rg.artist_credit AND a.gid = $1)
-        ";
+        WHERE ",
+    credited_to_artist!("rg.artist_credit"),
+);
 
-pub const BROWSE_RELEASE_GROUPS: &str = r"
+pub const BROWSE_RELEASE_GROUPS: &str = concat!(
+    r"
         SELECT rg.id, rg.gid, rg.name, rg.comment, rg.artist_credit,
                rgpt.name AS primary_type,
                rgm.first_release_date_year::int AS y,
@@ -408,16 +426,16 @@ pub const BROWSE_RELEASE_GROUPS: &str = r"
         FROM musicbrainz.release_group rg
         LEFT JOIN musicbrainz.release_group_primary_type rgpt ON rgpt.id = rg.type
         LEFT JOIN musicbrainz.release_group_meta rgm ON rgm.id = rg.id
-        WHERE EXISTS (
-            SELECT 1 FROM musicbrainz.artist_credit_name acn
-            JOIN musicbrainz.artist a ON a.id = acn.artist
-            WHERE acn.artist_credit = rg.artist_credit AND a.gid = $1)
+        WHERE ",
+    credited_to_artist!("rg.artist_credit"),
+    r"
         ORDER BY rgm.first_release_date_year ASC NULLS LAST,
                  rgm.first_release_date_month ASC NULLS LAST,
                  rgm.first_release_date_day ASC NULLS LAST,
                  rg.gid ASC
         LIMIT $2 OFFSET $3
-        ";
+        "
+);
 
 // MusicBrainz mirror — lookups
 pub const LOOKUP_ARTIST: &str = r"
@@ -707,7 +725,7 @@ pub const SEARCH_TMDB_ID_INDEX: &str = r"
         FROM tmdb_id_index
         WHERE kind = $2
           AND to_tsvector('simple', public.f_unaccent(name))
-              @@ websearch_to_tsquery('simple', public.f_unaccent($1))
+              @@ plainto_tsquery('simple', public.f_unaccent($1))
         ORDER BY score DESC, popularity DESC NULLS LAST, id ASC
         LIMIT $3
         ";
@@ -740,7 +758,7 @@ pub const SEARCH_IMDB_TITLES: &str = r"
         WITH matched AS (
             SELECT tconst, title_ua, num_votes
             FROM imdb_search_titles
-            WHERE tsv @@ websearch_to_tsquery('simple', public.f_unaccent($1))
+            WHERE tsv @@ plainto_tsquery('simple', public.f_unaccent($1))
               AND (cardinality($3::text[]) = 0 OR title_type = ANY($3))
             ORDER BY num_votes DESC
             LIMIT 500

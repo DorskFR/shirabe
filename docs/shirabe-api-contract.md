@@ -123,7 +123,8 @@ health/staleness for every registered ingest source.
 Shapes use MusicBrainz hyphenated keys (`artist-credit`, `release-group`,
 `track-count`, `sort-name`, …) exactly. The `query=` string accepts the fielded
 Lucene subset `release:`, `artist:`, `recording:`, `date:(YYYY*)`, `arid:`,
-`primarytype:`, `status:` — quotes, `(...)` groups, `AND`, escapes. The fuzzy
+`primarytype:`, `status:` — quotes, `(...)` groups, `AND`, escapes.
+`primarytype:(album OR ep)` matches either type; no other field reads `OR`. The fuzzy
 suffix (`term~` / `term~2`) is stripped (trigram search is already fuzzy). A
 release search with `arid:<mbid>` becomes an artist browse, optionally filtered
 by `primarytype:` and `status:`.
@@ -251,7 +252,7 @@ Two layers:
   200/404 bodies (JSON manifests) are disk-cached with a short TTL (300 s).
 - **Byte layer** — `GET /_ia/{host}/{*path}` streams `https://<host>/<path>`,
   bouncing any further CDN redirect back through `/_ia/`, and caches bytes on
-  disk (30 d positive / 6 h negative TTL, ~9 GiB budget with oldest-mtime
+  disk (30 d positive / 6 h negative TTL, 1 GiB budget with oldest-mtime
   eviction, single-flight per key). An `X-Cache-Status: HIT|MISS` header reports
   disposition. Requests are rate-limited per
   client (token bucket, default 50/s, burst 500); over the limit answers `429`

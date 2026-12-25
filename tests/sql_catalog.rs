@@ -103,6 +103,32 @@ async fn seed_provider_dbs(imdb: &PgPool, tmdb: &PgPool) {
 
 #[tokio::test]
 #[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_dash_in_a_film_title_does_not_exclude_the_word_after_it() {
+    let imdb = shirabe::db::connect(&provider_db("imdb").await, 1).await.unwrap();
+    let tmdb = shirabe::db::connect(&provider_db("tmdb").await, 1).await.unwrap();
+    seed_provider_dbs(&imdb, &tmdb).await;
+
+    let title = "Dune - Harbour";
+    let rows = sqlx::query(queries::SEARCH_TMDB_ID_INDEX)
+        .bind(title)
+        .bind("movie")
+        .bind(25_i64)
+        .fetch_all(&tmdb)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "tmdb");
+    let rows = sqlx::query(queries::SEARCH_IMDB_TITLES)
+        .bind(title)
+        .bind(25_i64)
+        .bind(vec!["movie".to_string()])
+        .fetch_all(&imdb)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "imdb");
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
 async fn every_catalog_statement_executes_against_real_schemas() {
     let mb = shirabe::db::connect(&mb_fixture_db().await, 2).await.unwrap();
     let imdb = shirabe::db::connect(&provider_db("imdb").await, 2).await.unwrap();

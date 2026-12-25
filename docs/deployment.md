@@ -75,6 +75,7 @@ inject `DATABASE_URL` and the API keys from your secret store.
 
 If the `/_ia` image proxy is used, mount persistent storage at
 `SHIRABE_COVERART_CACHE_DIR` and size it to `SHIRABE_COVERART_CACHE_MAX_BYTES`.
+Without a volume, keep that value well below the container's ephemeral-storage limit.
 
 `/_ia` is rate-limited per client address (`SHIRABE_IA_RATE_LIMIT_*`). Behind a
 reverse proxy that appends the client to `X-Forwarded-For`, set

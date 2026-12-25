@@ -222,8 +222,9 @@ pub struct Config {
 
     /// Soft upper bound (bytes) on the on-disk Cover Art byte cache. When a write
     /// pushes the cache over this, the oldest entries (by mtime) are evicted until
-    /// it is back under. Default ~9 GiB.
-    #[arg(long, env = "SHIRABE_COVERART_CACHE_MAX_BYTES", default_value_t = 9_663_676_416)]
+    /// it is back under. Default 1 GiB: without a volume the cache lives on the
+    /// container's own disk, where the kubelet evicts the pod at its limit.
+    #[arg(long, env = "SHIRABE_COVERART_CACHE_MAX_BYTES", default_value_t = 1_073_741_824)]
     pub coverart_cache_max_bytes: u64,
 
     /// Positive-cache TTL (seconds) for 200 image responses. Default 30 days.
@@ -339,6 +340,12 @@ mod tests {
         assert_eq!(parse("2500").unwrap().config.statement_timeout_ms, 2500);
         assert_eq!(parse("0").unwrap().config.statement_timeout_ms, 0);
         assert!(parse("-1").is_err());
+    }
+
+    #[test]
+    fn cover_cache_default_fits_a_2_gib_container_disk() {
+        const DISK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+        assert!(cfg(25, 100).coverart_cache_max_bytes <= DISK_LIMIT / 2);
     }
 
     #[test]

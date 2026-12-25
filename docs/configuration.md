@@ -52,7 +52,7 @@ if it is unset.
 | --- | --- | --- |
 | `SHIRABE_CAACHE_BASE_URL` | empty | External image-proxy base for rewritten artwork URLs; empty means shirabe's own relative `/_ia` route |
 | `SHIRABE_COVERART_CACHE_DIR` | `/var/cache/shirabe/coverart` | On-disk byte cache for the `/_ia` proxy; mount persistent storage here |
-| `SHIRABE_COVERART_CACHE_MAX_BYTES` | `9663676416` | Byte-cache soft budget (9 GiB, oldest-mtime eviction) |
+| `SHIRABE_COVERART_CACHE_MAX_BYTES` | `1073741824` | Byte-cache soft budget (1 GiB, oldest-mtime eviction) |
 | `SHIRABE_COVERART_POSITIVE_TTL_SECS` | `2592000` | Byte-cache TTL for 200 responses (30 days) |
 | `SHIRABE_COVERART_NEGATIVE_TTL_SECS` | `21600` | Byte-cache TTL for 404 responses (6 hours) |
 | `SHIRABE_COVERART_UPSTREAM_BASE` | `https://coverartarchive.org` | Upstream for the `/release`, `/release-group` redirect layer |
