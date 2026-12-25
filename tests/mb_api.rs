@@ -309,6 +309,50 @@ async fn merged_mbids_resolve_to_the_canonical_entity() {
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(body["id"], canonical, "{path}");
     }
+
+    let merged = "a1111111-1111-4111-8111-111111111111";
+    let (_, body) = get(&st, &format!("/ws/2/release-group?artist={merged}")).await;
+    assert_eq!(body["release-group-count"], 1, "the catalog of a merged artist");
+    assert_eq!(body["release-groups"][0]["id"], RELEASE_GROUP_MBID);
+    let (_, body) = get(&st, &format!("/ws/2/release?query=arid:{merged}")).await;
+    assert_eq!(body["count"], 2, "the releases of a merged artist");
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_primary_type_filter_takes_several_types() {
+    let url = mb_fixture_db().await;
+    let pool = shirabe::db::connect(&url, 1).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO musicbrainz.release_group_primary_type (id, name) VALUES (2, 'EP');
+         INSERT INTO musicbrainz.release_group (id, gid, name, artist_credit, type)
+         VALUES (10, gen_random_uuid(), 'Harbour Lights EP', 1, 2);
+         INSERT INTO musicbrainz.release (id, gid, name, artist_credit, release_group, status)
+         VALUES (10, gen_random_uuid(), 'Harbour Lights EP', 1, 10, 1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let st = state_with_db(&url, &[]);
+
+    for scope in [
+        format!("arid:{ARTIST_MBID}"),
+        "release:(harbour%20lights)".to_string(),
+        "release:(harbour%20lights)%20AND%20artist:(seaside%20radio)".to_string(),
+        "release:(harbour%20lite)".to_string(),
+        "release:(harbour%20lite)%20AND%20artist:(seaside%20radio)".to_string(),
+    ] {
+        for (types, count) in [("(album%20OR%20ep)", 3), ("album", 2), ("(EP)", 1), ("(other)", 0)]
+        {
+            let path = format!(
+                "/ws/2/release?query={scope}%20AND%20primarytype:{types}%20AND%20status:official"
+            );
+            let (status, body) = get(&st, &path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body["count"], count, "{path}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -489,6 +533,36 @@ async fn a_full_width_typo_is_still_found_within_an_artist() {
     let (titles, _) =
         releases(&pool, "ＨＡＲＢＯＵＲ ＬＩＧＨＴ", Some("Seaside Radio"), 0.3).await;
     assert_eq!(titles, ["Harbour Lights", "Harbour Lights"]);
+}
+
+#[tokio::test]
+#[ignore = "needs postgres (DATABASE_URL_TEST); run via make test-integration"]
+async fn a_dash_in_a_title_does_not_exclude_the_word_after_it() {
+    let pool = shirabe::db::connect(&mb_fixture_db().await, 1).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO musicbrainz.release (id, gid, name, artist_credit, release_group, status)
+         VALUES (10, gen_random_uuid(), 'Harbor', 1, 1, 1),
+                (11, gen_random_uuid(), 'Harbor (live)', 1, 1, 1);
+         INSERT INTO musicbrainz.recording (id, gid, name, artist_credit)
+         VALUES (10, gen_random_uuid(), 'Harbor', 1),
+                (11, gen_random_uuid(), 'Harbor (live)', 1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for artist in [None, Some("Seaside Radio")] {
+        for title in ["Harbor - Live", "Harbor – Live"] {
+            let (found, _) = releases(&pool, title, artist, 0.3).await;
+            assert_eq!(found, ["Harbor (live)"], "release {title} by {artist:?}");
+            let page =
+                repo::search_recordings(&pool, title, artist, 25, 0, 0.3, KNOBS).await.unwrap();
+            let found: Vec<_> = page.items.into_iter().map(|r| r.title).collect();
+            assert_eq!(found, ["Harbor (live)"], "recording {title} by {artist:?}");
+        }
+        let (found, _) = releases(&pool, "- Harbor", artist, 0.3).await;
+        assert_eq!(found, ["Harbor", "Harbor (live)"], "a leading dash, by {artist:?}");
+    }
 }
 
 #[tokio::test]

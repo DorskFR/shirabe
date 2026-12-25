@@ -131,7 +131,8 @@ fn read_value(chars: &[char], start: usize) -> (String, usize) {
             i += 1;
             let s = i;
             while i < chars.len() && chars[i] != '"' {
-                i += 1;
+                let step = if chars[i] == '\\' { 2 } else { 1 };
+                i = (i + step).min(chars.len());
             }
             let value: String = chars[s..i].iter().collect();
             if i < chars.len() {
@@ -290,6 +291,16 @@ mod tests {
         let q = parse(r"release:(AC\/DC\: Live) AND artist:(AC\/DC)");
         assert_eq!(q.release.as_deref(), Some("AC/DC: Live"));
         assert_eq!(q.artist.as_deref(), Some("AC/DC"));
+    }
+
+    #[test]
+    fn escaped_quotes_inside_a_phrase() {
+        let q = parse(r#"recording:"\"Heroes\"" AND artist:"\"Weird Al\" Yankovic""#);
+        assert_eq!(q.recording.as_deref(), Some(r#""Heroes""#));
+        assert_eq!(q.artist.as_deref(), Some(r#""Weird Al" Yankovic"#));
+
+        let unclosed = parse(r#"recording:"Heroes\"#);
+        assert_eq!(unclosed.recording.as_deref(), Some(r"Heroes\"));
     }
 
     #[test]
