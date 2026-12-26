@@ -19,6 +19,8 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracerProvider, Tracer};
+use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
 use tracing::{Span, Subscriber};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
@@ -93,6 +95,26 @@ pub fn exporting_subscriber(
     tracing_subscriber::registry()
         .with(fmt_layer(default_filter, ansi))
         .with(export_layers(tracer, default_filter))
+        .with(AskForEach)
+}
+
+/// Has the filters asked for every single event.
+///
+/// Layers with a filter of their own keep its last answer until an event takes
+/// it. A library that asks over the `log` bridge without sending anything leaves
+/// such an answer behind, and an event whose filters are not asked again then
+/// goes by it: it is lost, whatever its level.
+struct AskForEach;
+
+impl<S: Subscriber> Layer<S> for AskForEach {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    /// Leaves the level to the filters; `None` would let every trace event in.
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
 }
 
 fn fmt_layer<S>(default_filter: &str, ansi: bool) -> impl Layer<S> + use<S>
