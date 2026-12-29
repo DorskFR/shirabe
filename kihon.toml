@@ -1,0 +1,11 @@
+commit = ["rust-format"]
+push = ["holes"]
+gate = ["cargo test --quiet"]
+
+[args]
+rust-format = "+nightly"
+
+[[run]]
+on = "pre-commit"
+when = ["*.rs"]
+command = "cargo clippy --all-targets --quiet -- -D warnings"
