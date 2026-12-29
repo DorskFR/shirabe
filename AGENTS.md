@@ -69,5 +69,5 @@ consumer applications that only need a few ws/2 endpoints.
 
 `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings` and
 `cargo test` must all pass. The hooks run them: format and clippy at commit,
-tests at push. To test a commit by hand, run `gate-once -- cargo test --quiet`:
+tests at push. To test a commit by hand, run `kihon gate`:
 the push then skips the tests it already passed.
