@@ -60,6 +60,14 @@ jobs:
           done
           exit 1
 
+      # Trivy takes an expired list without a word and finds nothing newer in it.
+      - name: Tell an old vulnerability list
+        run: |
+          day=$(trivy version --format json | jq -r '.VulnerabilityDB.UpdatedAt[:10]')
+          age=$((($(date +%s) - $(date -d "$day" +%s)) / 86400))
+          echo "vulnerability list of $day, $age days old"
+          [ "$age" -lt 2 ] || echo "::warning title=Old vulnerability list::list $age days old ($day): what became known since then is not found"
+
       - name: Scan Cargo.lock
         run: make scan/lock
 
